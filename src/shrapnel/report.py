@@ -19,6 +19,64 @@ def _counts(report: Report) -> dict[str, int]:
     return counts
 
 
+UNPROMPTED_RULES = {"SH001", "SH003", "SH006"}
+CROSS_AGENT_RULES = {"SH009", "SH010"}
+
+
+def _agent_tags(report: Report, agent) -> list[str]:
+    tags: list[str] = []
+    if any(f.agent == agent.agent and f.rule in UNPROMPTED_RULES for f in report.findings):
+        tags.append("acts without asking")
+    sandbox = agent.shell_sandbox.lower()
+    if "no sandbox" in sandbox or sandbox.startswith("none"):
+        tags.append("no sandbox")
+    elif "not read" not in sandbox and "unknown" not in sandbox:
+        tags.append("sandboxed")
+    net = agent.network.lower()
+    if "unrestricted" in net or "allowed from" in net:
+        tags.append("network open")
+    elif "limited" in net or "blocked" in net or "no domains" in net:
+        tags.append("network limited")
+    enabled = [s for s in agent.mcp_servers if s.enabled]
+    if enabled:
+        auto = sum(1 for s in enabled if s.auto_approved)
+        tags.append(f"{len(enabled)} MCP server{'s' if len(enabled) != 1 else ''}"
+                    + (f" ({auto} auto-approved)" if auto else ""))
+    return tags
+
+
+def render_text(report: Report, top: int = 3) -> str:
+    """Short summary: one block per agent with its worst findings."""
+    out: list[str] = []
+    counts = _counts(report)
+    summary = ", ".join(f"{n} {s}" for s, n in counts.items() if n) or "no findings"
+    where = f" in {report.project}" if report.project else ""
+    out.append(f"shrapnel {report.tool_version}{where}: {summary}")
+    out.append("")
+    if not report.agents:
+        out.append("No supported coding agents were found.")
+        return "\n".join(out) + "\n"
+
+    width = max(len(a.agent) for a in report.agents)
+    for a in report.agents:
+        tags = _agent_tags(report, a)
+        out.append(f"{a.agent.ljust(width)}  {' · '.join(tags) if tags else 'nothing notable'}")
+        mine = [f for f in report.findings if f.agent == a.agent and f.rule not in CROSS_AGENT_RULES]
+        for f in mine[:top]:
+            out.append(f"  {f.severity.value.upper():<8}  {f.title}")
+        if len(mine) > top:
+            out.append(f"  ... {len(mine) - top} more")
+        out.append("")
+
+    shared = [f for f in report.findings if f.rule in CROSS_AGENT_RULES]
+    for f in shared:
+        out.append(f"{f.severity.value.upper():<8}  {f.title}")
+    if shared:
+        out.append("")
+    out.append("Run with --verbose for details, fixes and every MCP server, hook and credential file.")
+    return "\n".join(out) + "\n"
+
+
 def render_markdown(report: Report) -> str:
     out: list[str] = []
     w = out.append

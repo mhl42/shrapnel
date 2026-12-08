@@ -68,7 +68,7 @@ def run(ctx: ScanContext) -> Report:
         tool_version=__version__,
         generated_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         host=platform.system(),
-        project=ctx.show(ctx.project) if ctx.project else None,
+        project=ctx.project.name if ctx.project else None,
         agents=agents,
         credential_files=creds,
         secret_env_names=env_names,

@@ -13,34 +13,42 @@ It runs locally, reads files only, and sends nothing anywhere.
 Python 3.11 or later. No dependencies.
 
 ```bash
-pipx install git+https://github.com/mhl42/shrapnel   # or: pip install -e . from a clone
+pipx install git+https://github.com/mhl42/shrapnel
 cd ~/code/my-project
-shrapnel scan                 # report for this project plus your user-level config
+shrapnel scan                 # short summary: each agent and its top risks
+shrapnel scan --verbose       # full Markdown report with details and fixes
 shrapnel scan --no-project    # user-level config only
 shrapnel scan --format json -o today.json
 shrapnel diff last-week.json today.json
 shrapnel scan --fail-on high  # exit 1 in CI if anything high or critical turns up
 ```
 
-## What a report looks like
+## What it looks like
 
-An excerpt, from the test fixture in `tests/test_scan.py`:
+The default output, from the test fixture in `tests/test_scan.py`:
 
 ```text
-**15 findings** across 3 agents: 2 critical, 5 high, 7 medium, 1 low.
+shrapnel 0.2.0 in my-project: 2 critical, 5 high, 7 medium, 1 low
 
-| Agent       | Approval          | Shell commands                       | Network      | MCP servers (auto-approved) |
-| Claude Code | bypassPermissions | none: run with your full user rights | unrestricted | 2 (2) |
-| Codex       | never             | danger-full-access: no sandbox       | unrestricted | 1 (1) |
+Claude Code  acts without asking · no sandbox · network open · 2 MCP servers (2 auto-approved)
+  CRITICAL  Default mode is bypassPermissions
+  HIGH      MCP server 'github' has a credential written into its config
+  HIGH      Working directories include '~/'
+  ... 6 more
 
-### CRITICAL SH001: approval_policy is never and there is no sandbox
-Codex runs any command with your full rights and never asks.
+Codex        acts without asking · no sandbox · network open · 1 MCP server (1 auto-approved)
+  CRITICAL  approval_policy is never and there is no sandbox
+  HIGH      MCP server 'linear' has a credential written into its config
+  MEDIUM    MCP server 'linear' runs all tools without asking
 
-### HIGH SH009: 3 credential files are readable by an agent that can act without asking
-Found: AWS access keys; SSH private key; project .env file.
+Cursor       1 MCP server
+  HIGH      MCP server 'db' has a credential written into its config
+
+HIGH      3 credential files are readable by an agent that can act without asking
+MEDIUM    1 secret-named environment variable is inherited by agents started from this shell
 ```
 
-The full report also lists every MCP server with the command or URL it runs (secrets redacted), every hook, every credential file found, and every config file read.
+`--verbose` adds what each finding means and how to fix it, plus every MCP server with the command or URL it runs (secrets redacted), every hook, every credential file found, and every config file read.
 
 ## Rules
 

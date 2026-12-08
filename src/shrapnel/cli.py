@@ -10,7 +10,7 @@ from pathlib import Path
 from . import __version__
 from .context import ScanContext
 from .model import Severity
-from .report import diff, render_markdown
+from .report import diff, render_markdown, render_text
 from .scan import run
 
 
@@ -26,7 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("project", nargs="?", default=".", help="project folder to include (default: current folder)")
     scan.add_argument("--no-project", action="store_true", help="scan only user-level configuration")
     scan.add_argument("--home", type=Path, help="home folder to scan (default: yours)")
-    scan.add_argument("--format", choices=["md", "json"], default="md")
+    scan.add_argument("-v", "--verbose", action="store_true", help="full report with details and fixes (Markdown)")
+    scan.add_argument("--format", choices=["text", "md", "json"], default="text",
+                      help="text: short summary (default); md: full Markdown report; json: everything")
     scan.add_argument("-o", "--output", type=Path, help="write the report to a file")
     scan.add_argument(
         "--fail-on",
@@ -49,7 +51,12 @@ def main(argv: list[str] | None = None) -> int:
     project = None if args.no_project else Path(args.project)
     ctx = ScanContext.from_env(home=args.home, project=project)
     report = run(ctx)
-    text = json.dumps(report.to_dict(), indent=2) + "\n" if args.format == "json" else render_markdown(report)
+    if args.format == "json":
+        text = json.dumps(report.to_dict(), indent=2) + "\n"
+    elif args.format == "md" or args.verbose:
+        text = render_markdown(report)
+    else:
+        text = render_text(report)
     if args.output:
         args.output.write_text(text, encoding="utf-8")
         print(f"Wrote {args.output} ({len(report.findings)} findings)", file=sys.stderr)

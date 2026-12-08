@@ -173,3 +173,15 @@ def test_secret_env_name_matching():
         assert f(yes), yes
     for no in ["MAX_THINKING_TOKENS", "CLAUDE_CODE_SESSION_ID", "PATH", "KEYBOARD_LAYOUT", "HOME", "TOKENIZERS_PARALLELISM"]:
         assert not f(no), no
+
+
+def test_default_text_output_is_short(tmp_path, monkeypatch, capsys):
+    home, proj = risky_home(tmp_path)
+    monkeypatch.setattr("os.environ", {"PATH": "/bin"})
+    main(["scan", str(proj), "--home", str(home)])
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) < 25
+    assert "acts without asking" in out and "... 6 more" in out
+    assert "## " not in out and SECRET not in out
+    main(["scan", str(proj), "--home", str(home), "--verbose"])
+    assert "## Findings" in capsys.readouterr().out
