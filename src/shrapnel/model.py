@@ -1,0 +1,98 @@
+"""Data model for a blast radius report.
+
+Nothing in this model ever holds a secret value. Secrets are recorded by
+name (an environment variable name, a config key, a file path) only.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+
+
+class Severity(str, Enum):
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
+
+    @property
+    def rank(self) -> int:
+        return ["info", "low", "medium", "high", "critical"].index(self.value)
+
+
+@dataclass
+class McpServer:
+    agent: str
+    name: str
+    scope: str  # user, project, local, managed
+    source: str  # config file it came from
+    transport: str  # stdio or http
+    target: str  # command line or URL, secrets never included
+    env_keys: list[str] = field(default_factory=list)
+    inline_secret_keys: list[str] = field(default_factory=list)
+    auto_approved: bool = False
+    enabled: bool = True
+
+
+@dataclass
+class Hook:
+    agent: str
+    event: str
+    command: str
+    source: str
+
+
+@dataclass
+class AgentProfile:
+    agent: str
+    config_files: list[str] = field(default_factory=list)
+    approval: str = "unknown"  # how the agent decides whether to ask the owner
+    shell_sandbox: str = "unknown"  # what confines shell commands
+    write_scope: list[str] = field(default_factory=list)
+    network: str = "unknown"
+    allow_rules: list[str] = field(default_factory=list)
+    deny_rules: list[str] = field(default_factory=list)
+    hooks: list[Hook] = field(default_factory=list)
+    mcp_servers: list[McpServer] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Finding:
+    rule: str
+    severity: Severity
+    agent: str
+    title: str
+    detail: str
+    source: str = ""
+
+    @property
+    def key(self) -> str:
+        """Stable identity used to diff two reports."""
+        return f"{self.rule}|{self.agent}|{self.title}|{self.source}"
+
+
+@dataclass
+class CredentialFile:
+    path: str
+    kind: str
+
+
+@dataclass
+class Report:
+    tool_version: str
+    generated_at: str
+    host: str
+    project: str | None
+    agents: list[AgentProfile] = field(default_factory=list)
+    credential_files: list[CredentialFile] = field(default_factory=list)
+    secret_env_names: list[str] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        for f in d["findings"]:
+            f["severity"] = f["severity"].value if isinstance(f["severity"], Severity) else f["severity"]
+        return d

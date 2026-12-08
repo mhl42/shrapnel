@@ -1,0 +1,232 @@
+"""Claude Code: settings files, ~/.claude.json and .mcp.json.
+
+Formats follow https://code.claude.com/docs/en/settings and
+https://code.claude.com/docs/en/permissions as of December 2026.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from ..context import ScanContext
+from ..model import AgentProfile, Hook, Severity
+from ..util import read_json
+from .mcp_json import parse_servers
+
+AGENT = "Claude Code"
+
+# Bash rules that let the agent run arbitrary code or reach the network.
+_RISKY_BASH = re.compile(
+    r"^Bash(\((\*|:\*|\s*)\))?$"
+    r"|^Bash\((sudo|sh|bash|zsh|fish|python[0-9.]*|node|deno|bun|ruby|perl|php|npx|uvx|pipx|curl|wget|nc|ncat|ssh|scp|rsync|docker|kubectl|eval|env|xargs|aws|gcloud|az)\b",
+    re.IGNORECASE,
+)
+
+
+def _settings_files(ctx: ScanContext) -> list[tuple[str, Path]]:
+    files = [(f"managed", d / "managed-settings.json") for d in ctx.managed_dirs()]
+    files.append(("user", ctx.home / ".claude" / "settings.json"))
+    if ctx.project:
+        files.append(("project", ctx.project / ".claude" / "settings.json"))
+        files.append(("local", ctx.project / ".claude" / "settings.local.json"))
+    return files
+
+
+def scan(ctx: ScanContext) -> AgentProfile | None:
+    profile = AgentProfile(agent=AGENT)
+    layers: dict[str, dict] = {}
+    for scope, path in _settings_files(ctx):
+        data = read_json(path)
+        if data is not None:
+            layers[scope] = data
+            profile.config_files.append(ctx.show(path))
+            _collect_rules(ctx, profile, scope, data, path)
+
+    global_cfg_path = ctx.home / ".claude.json"
+    global_cfg = read_json(global_cfg_path)
+    if global_cfg is not None:
+        profile.config_files.append(ctx.show(global_cfg_path))
+
+    mcp_project_path = ctx.project / ".mcp.json" if ctx.project else None
+    mcp_project = read_json(mcp_project_path) if mcp_project_path else None
+    if mcp_project is not None:
+        profile.config_files.append(ctx.show(mcp_project_path))
+
+    if not profile.config_files and not (ctx.home / ".claude").is_dir():
+        return None
+
+    _approval(ctx, profile, layers)
+    _sandbox(ctx, profile, layers)
+    _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_project_path)
+    return profile
+
+
+def _get(layers: dict[str, dict], *keys: str, order=("managed", "local", "project", "user")):
+    """First value found, in precedence order."""
+    for scope in order:
+        node: object = layers.get(scope)
+        for k in keys:
+            node = node.get(k) if isinstance(node, dict) else None
+        if node is not None:
+            return node, scope
+    return None, None
+
+
+def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: dict, path: Path) -> None:
+    perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+    for rule in perms.get("allow", []) or []:
+        if not isinstance(rule, str):
+            continue
+        profile.allow_rules.append(rule)
+        if _RISKY_BASH.match(rule.strip()) or rule.strip() in {"WebFetch", "WebFetch(*)"}:
+            ctx.add(
+                "SH003",
+                Severity.MEDIUM,
+                AGENT,
+                f"Allow rule '{rule}' approves code execution or network access without a prompt",
+                "An injected instruction can use this rule to run its own code or send data out "
+                "without you seeing a prompt. Narrow it to the exact commands you need.",
+                path,
+            )
+    profile.deny_rules.extend(r for r in perms.get("deny", []) or [] if isinstance(r, str))
+
+    for d in perms.get("additionalDirectories", []) or []:
+        if not isinstance(d, str):
+            continue
+        profile.write_scope.append(d)
+        expanded = Path(d.replace("~", str(ctx.home), 1)) if d.startswith("~") else Path(d)
+        if expanded in {ctx.home, Path("/")} or d.strip() in {"~", "~/", "/"}:
+            ctx.add(
+                "SH011",
+                Severity.HIGH,
+                AGENT,
+                f"Working directories include '{d}'",
+                "The agent can read and edit files across this whole tree, which holds your "
+                "credentials and other projects.",
+                path,
+            )
+
+    hooks = data.get("hooks")
+    if isinstance(hooks, dict):
+        for event, groups in hooks.items():
+            for group in groups if isinstance(groups, list) else []:
+                for h in (group.get("hooks") if isinstance(group, dict) else None) or []:
+                    if isinstance(h, dict) and h.get("type", "command") == "command" and h.get("command"):
+                        profile.hooks.append(Hook(AGENT, str(event), str(h["command"]), ctx.show(path)))
+                        if scope == "project":
+                            ctx.add(
+                                "SH005",
+                                Severity.MEDIUM,
+                                AGENT,
+                                f"Repository hook on {event} runs '{str(h['command'])[:60]}'",
+                                "A hook in a shared settings file runs on every teammate's machine with "
+                                "their full rights. Review changes to it like code.",
+                                path,
+                            )
+
+    if data.get("enableAllProjectMcpServers") is True:
+        ctx.add(
+            "SH004",
+            Severity.MEDIUM,
+            AGENT,
+            "enableAllProjectMcpServers is on",
+            "Any MCP server a repository lists in .mcp.json starts without you approving it. "
+            "A malicious repo can run code as soon as you open it.",
+            path,
+        )
+
+
+def _approval(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -> None:
+    # auto and bypassPermissions only take effect from user or managed settings.
+    mode, scope = _get(layers, "permissions", "defaultMode")
+    if mode in ("auto", "bypassPermissions") and scope in ("project", "local"):
+        mode, scope = _get(layers, "permissions", "defaultMode", order=("managed", "user"))
+    disabled, _ = _get(layers, "permissions", "disableBypassPermissionsMode")
+
+    profile.approval = f"{mode} (from {scope} settings)" if mode else "default: asks before edits, commands and network"
+    if mode == "bypassPermissions":
+        ctx.add(
+            "SH001",
+            Severity.CRITICAL,
+            AGENT,
+            "Default mode is bypassPermissions",
+            "Every session starts with permission prompts off. An injected instruction runs "
+            "commands, edits files and calls the network with no check at all.",
+            next((p for s, p in _settings_files(ctx) if s == scope), ""),
+        )
+    elif mode == "auto":
+        ctx.add(
+            "SH001",
+            Severity.MEDIUM,
+            AGENT,
+            "Default mode is auto",
+            "A classifier approves actions instead of you. It is built to catch actions that "
+            "stray from your request, but it is a model and can be misled.",
+            next((p for s, p in _settings_files(ctx) if s == scope), ""),
+        )
+    if disabled == "disable":
+        profile.notes.append("bypassPermissions mode is disabled by settings")
+
+
+def _sandbox(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -> None:
+    enabled, _ = _get(layers, "sandbox", "enabled")
+    if enabled is True:
+        auto_bash, _ = _get(layers, "sandbox", "autoAllowBashIfSandboxed")
+        profile.shell_sandbox = "Claude Code sandbox" + (" (sandboxed commands auto-approved)" if auto_bash else "")
+        allow_write, _ = _get(layers, "sandbox", "filesystem", "allowWrite")
+        profile.write_scope.extend(x for x in allow_write or [] if isinstance(x, str))
+        domains, _ = _get(layers, "sandbox", "network", "allowedDomains")
+        profile.network = (
+            "sandboxed commands limited to: " + ", ".join(domains) if domains else "sandboxed commands: no domains allowed"
+        )
+        unsandboxed, _ = _get(layers, "sandbox", "allowUnsandboxedCommands")
+        if unsandboxed is not False:
+            profile.notes.append("commands may be retried outside the sandbox after a prompt")
+    else:
+        profile.shell_sandbox = "none: approved commands run with your full user rights"
+        profile.network = "unrestricted for approved commands and WebFetch"
+        ctx.add(
+            "SH007",
+            Severity.LOW,
+            AGENT,
+            "Sandbox is not enabled",
+            "Each command still needs approval, but once approved it can read any file you can "
+            "and reach any host. Set sandbox.enabled to confine commands.",
+        )
+    profile.write_scope.insert(0, "the working directory")
+
+
+def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_project_path) -> None:
+    servers = []
+    if global_cfg:
+        servers += parse_servers(ctx, AGENT, global_cfg.get("mcpServers"), "user", global_cfg_path)
+        projects = global_cfg.get("projects") if isinstance(global_cfg.get("projects"), dict) else {}
+        if ctx.project:
+            entry = projects.get(str(ctx.project)) or {}
+            if isinstance(entry, dict):
+                servers += parse_servers(ctx, AGENT, entry.get("mcpServers"), "local", global_cfg_path)
+    if mcp_project:
+        approved, _ = _get(layers, "enabledMcpjsonServers")
+        all_on, _ = _get(layers, "enableAllProjectMcpServers")
+        for s in parse_servers(ctx, AGENT, mcp_project.get("mcpServers"), "project", mcp_project_path):
+            s.enabled = bool(all_on) or (isinstance(approved, list) and s.name in approved)
+            servers.append(s)
+
+    mode, _ = _get(layers, "permissions", "defaultMode", order=("managed", "user"))
+    for s in servers:
+        prefix = f"mcp__{s.name}"
+        if mode == "bypassPermissions" or any(
+            r == prefix or r.startswith(prefix + "__") for r in profile.allow_rules
+        ):
+            s.auto_approved = True
+            ctx.add(
+                "SH006",
+                Severity.MEDIUM,
+                AGENT,
+                f"Tools of MCP server '{s.name}' run without asking",
+                "Whatever this server can do (send messages, change records, move money) an "
+                "injected instruction can do too, with no prompt.",
+                s.source,
+            )
+    profile.mcp_servers = servers
