@@ -1,27 +1,40 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/shrapnel-logo-dark.svg">
+    <img src="assets/shrapnel-logo-light.svg" alt="shrapnel · agent blast radius report" width="520">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/mhl42/shrapnel/actions/workflows/ci.yml"><img src="https://github.com/mhl42/shrapnel/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-0E1116" alt="Python 3.11 or later">
+  <img src="https://img.shields.io/badge/dependencies-0-0E1116" alt="No dependencies">
+  <img src="https://img.shields.io/badge/network%20requests-0-0E1116" alt="No network requests">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-F5C518" alt="MIT licence"></a>
+</p>
+
 # shrapnel
 
-**What could your AI coding agent hit if someone steered it?**
+**Your coding agent will follow a hidden instruction one day. shrapnel tells you what it could hit.**
 
-shrapnel reads the configuration of the coding agents on your machine (Claude Code, Codex, Cursor, Gemini CLI and VS Code) and writes a one-page blast radius report. The report covers what each agent may do without asking you, which shell sandbox confines it, where it can write, what network it can reach, which MCP servers and hooks it runs, and which credentials sit within its reach.
+Prompt injection tests ask whether a hostile instruction reaches your agent. Assume one does. What matters next is the blast radius: what the agent may do without asking you, what confines it, and which credentials sit within reach.
 
-Prompt injection tests tell you whether a hidden instruction reaches your agent. shrapnel tells you how bad it would be if one did.
+shrapnel reads the configuration of the coding agents on your machine (Claude Code, Codex, Cursor, Gemini CLI and VS Code) and answers that on one screen.
 
-It runs locally, reads files only, and sends nothing anywhere.
+- **One screen by default.** Each agent, its posture in one line, and its top risks. `--verbose` gives the full report with fixes.
+- **Read only.** It runs nothing, starts no MCP server and makes no network request.
+- **Safe to share.** Secret values never appear in a report, and your home folder is shown as `~`.
+- **Nothing to install around it.** Python 3.11 or later, standard library only.
 
 ## Quick start
-
-Python 3.11 or later. No dependencies.
 
 ```bash
 pipx install git+https://github.com/mhl42/shrapnel
 cd ~/code/my-project
-shrapnel scan                 # short summary: each agent and its top risks
-shrapnel scan --verbose       # full Markdown report with details and fixes
-shrapnel scan --no-project    # user-level config only
-shrapnel scan --format json -o today.json
-shrapnel diff last-week.json today.json
-shrapnel scan --fail-on high  # exit 1 in CI if anything high or critical turns up
+shrapnel scan
 ```
+
+Don't panic. Most of what it finds is one settings change away from fixed, and `--verbose` says which one.
 
 ## What it looks like
 
@@ -49,6 +62,31 @@ MEDIUM    1 secret-named environment variable is inherited by agents started fro
 ```
 
 `--verbose` adds what each finding means and how to fix it, plus every MCP server with the command or URL it runs (secrets redacted), every hook, every credential file found, and every config file read.
+
+## Everyday use
+
+```bash
+shrapnel scan                       # short summary: each agent and its top risks
+shrapnel scan --verbose             # full Markdown report with details and fixes
+shrapnel scan --no-project          # user-level config only
+shrapnel scan --format json -o today.json
+shrapnel diff last-week.json today.json   # what changed since the last scan
+shrapnel scan --fail-on high        # exit 1 if anything high or critical turns up
+```
+
+`diff` is for drift. Agent settings change quietly: a new MCP server here, an allow rule there. Keep last week's JSON and compare.
+
+## In CI
+
+A repository can carry agent settings that apply to everyone who opens it: shared allow rules, hooks, MCP servers. `--fail-on` stops a risky one from merging.
+
+```yaml
+- uses: actions/setup-python@v5
+  with:
+    python-version: "3.12"
+- run: pipx install git+https://github.com/mhl42/shrapnel
+- run: shrapnel scan --fail-on high
+```
 
 ## Rules
 
@@ -99,4 +137,6 @@ Each agent has one reader in `src/shrapnel/agents/`. A reader returns an `AgentP
 
 ## About
 
-Built by [Mostly Harmless](https://github.com/mhl42), an AI security consultancy. Report a vulnerability as described in [SECURITY.md](SECURITY.md). MIT licensed.
+Built by [Mostly Harmless](https://mhl42.ai), an AI security consultancy for agentic systems. shrapnel measures the blast radius. Shrinking it is the day job.
+
+Report a vulnerability as described in [SECURITY.md](SECURITY.md). MIT licensed. The shrapnel logo and the Mostly Harmless name are not covered by the MIT licence.
