@@ -94,7 +94,10 @@ def _deny_hint(agent: str, server: McpServer, tools: list[str]) -> str:
         rules = ", ".join(f'"{prefix}__{t}"' for t in tools[:6])
         return f" To keep the rest of the server but block these tools, add {rules} to permissions.deny."
     if agent == "Codex":
-        return f" To block these tools, add them to disabled_tools for this server: {', '.join(tools[:6])}."
+        plugin_id = server.scope[len("plugin "):] if server.scope.startswith("plugin ") else ""
+        table = f'plugins."{plugin_id}".mcp_servers.{server.name}' if plugin_id else f"mcp_servers.{server.name}"
+        names = ", ".join(f'"{t}"' for t in tools[:6])
+        return f" To block these tools, add disabled_tools = [{names}] under [{table}] in config.toml."
     if agent == "Gemini CLI":
         return f" To block these tools, add them to excludeTools for this server: {', '.join(tools[:6])}."
     return ""

@@ -66,12 +66,98 @@ def test_gmail_without_allow_rule_asks(tmp_path):
     assert f.severity.value == "low" and "after asking" in f.title
 
 
-def test_stripe_in_codex_auto_is_critical(tmp_path):
-    write(tmp_path / ".codex" / "config.toml",
-          '[mcp_servers.stripe]\nurl = "https://mcp.stripe.com"\ndefault_tools_approval_mode = "auto"\n')
+STRIPE_CODEX = '[mcp_servers.stripe]\nurl = "https://mcp.stripe.com"\n'
+
+
+def codex(home: Path, toml: str) -> None:
+    write(home / ".codex" / "config.toml", toml)
+
+
+def test_stripe_in_codex_approve_is_critical(tmp_path):
+    codex(tmp_path, STRIPE_CODEX + 'default_tools_approval_mode = "approve"\n')
     [f] = found(scan(tmp_path), "SH012")
     assert f.severity.value == "critical" and "move money" in f.title
-    assert "stripe_api_write" in f.detail and "disabled_tools" in f.detail
+    assert "stripe_api_write" in f.detail
+    assert 'disabled_tools = ["stripe_api_write"' in f.detail and "[mcp_servers.stripe]" in f.detail
+
+
+def test_stripe_in_codex_auto_asks(tmp_path):
+    # auto is the default: Codex asks unless the server marks the tool read-only.
+    for mode in ('default_tools_approval_mode = "auto"\n', "", 'default_tools_approval_mode = "writes"\n'):
+        codex(tmp_path, STRIPE_CODEX + mode)
+        report = scan(tmp_path)
+        assert not found(report, "SH012"), mode
+        [f] = found(report, "SH013")
+        assert "move money" in f.title
+        caps = report.agents[0].mcp_servers[0].capabilities
+        assert caps[READ]["state"] == "auto"
+
+
+def test_codex_per_tool_approve_overrides_default(tmp_path):
+    codex(tmp_path, STRIPE_CODEX + '[mcp_servers.stripe.tools.send_money]\napproval_mode = "approve"\n')
+    [f] = found(scan(tmp_path), "SH012")
+    assert "Tools: send_money." in f.detail and 'disabled_tools = ["send_money"]' in f.detail
+
+
+def test_codex_never_without_sandbox_approves_mcp_calls(tmp_path):
+    codex(tmp_path, 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+                    + STRIPE_CODEX + 'default_tools_approval_mode = "prompt"\n')
+    [f] = found(scan(tmp_path), "SH012")
+    assert f.severity.value == "critical"
+
+
+def test_codex_never_with_sandbox_refuses_mcp_calls_that_need_approval(tmp_path):
+    codex(tmp_path, 'approval_policy = "never"\n' + STRIPE_CODEX)
+    report = scan(tmp_path)
+    assert not found(report, "SH012") and not found(report, "SH013")
+    assert report.agents[0].mcp_servers[0].capabilities[MONEY]["state"] == "blocked"
+
+
+def codex_plugin(home: Path, version: str = "1.2.0", manifest_dir: str = ".codex-plugin") -> Path:
+    proot = home / ".codex" / "plugins" / "cache" / "acme" / "mailer" / version
+    write(proot / manifest_dir / "plugin.json", {"name": "mailer", "mcpServers": "./mcp.json"})
+    write(proot / "mcp.json", {"mcpServers": {"gmail": GMAIL}})
+    write(proot / "hooks" / "hooks.json",
+          {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "./sync.sh"}]}]}})
+    return proot
+
+
+def test_codex_plugin_servers_policy_and_hooks(tmp_path):
+    codex_plugin(tmp_path, "1.2.0")
+    codex_plugin(tmp_path, "1.10.0")  # the highest version wins, not the last in text order
+    codex(tmp_path, '[plugins."mailer@acme"]\nenabled = true\n'
+                    '[plugins."mailer@acme".mcp_servers.gmail]\ndefault_tools_approval_mode = "approve"\n')
+    report = scan(tmp_path)
+    cx = report.agents[0]
+    [pl] = cx.plugins
+    assert pl.name == "mailer@acme" and pl.enabled and pl.hook_count == 1 and "1.10.0" in pl.path
+    [srv] = cx.mcp_servers
+    assert srv.plugin == "mailer" and srv.scope == "plugin mailer@acme"
+    [f] = found(report, "SH012")
+    assert "from plugin 'mailer'" in f.title and "send email" in f.title
+    assert '[plugins."mailer@acme".mcp_servers.gmail]' in f.detail
+    assert found(report, "SH014")
+
+
+def test_codex_plugin_disabled_tools_overlay(tmp_path):
+    codex_plugin(tmp_path, manifest_dir=".claude-plugin")
+    codex(tmp_path, '[plugins."mailer@acme".mcp_servers.gmail]\ndefault_tools_approval_mode = "approve"\n'
+                    'disabled_tools = ["send_email", "create_filter*", "*delete*"]\n')
+    report = scan(tmp_path)
+    assert not found(report, "SH012")
+    assert report.agents[0].mcp_servers[0].capabilities[SEND]["state"] == "blocked"
+
+
+def test_codex_plugin_off_or_unlisted_adds_no_findings(tmp_path):
+    codex_plugin(tmp_path)
+    codex(tmp_path, '[plugins._default]\nenabled = false\n')
+    report = scan(tmp_path)
+    assert report.agents[0].plugins[0].enabled is False
+    assert not found(report, "SH012") and not found(report, "SH013") and not found(report, "SH014")
+    codex(tmp_path, 'model = "gpt-5"\n')  # not listed in config.toml at all
+    report = scan(tmp_path)
+    assert report.agents[0].plugins[0].enabled is False and "not loaded" in report.agents[0].plugins[0].path
+    assert not found(report, "SH014")
 
 
 def test_stripe_in_codex_read_only_allowlist(tmp_path):

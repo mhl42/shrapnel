@@ -10,6 +10,7 @@ from pathlib import Path
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Severity
 from ..capabilities import ASKS, AUTO, BLOCKED, READ, ToolPolicy, assess, match_any
+from . import codex_plugins
 from ..util import bearer_in_header, command_line, looks_like_inline_secret, read_toml, scrub_url, url_has_credential
 
 AGENT = "Codex"
@@ -118,7 +119,8 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
 
     for scope, path, cfg in layers:
         _hooks(ctx, profile, cfg, path)
-        _mcp(ctx, profile, cfg, scope, path, never)
+        _mcp(ctx, profile, cfg, scope, path, never, full)
+    codex_plugins.scan(ctx, profile, home, layers, never, full)
     return profile
 
 
@@ -143,15 +145,24 @@ def _env_var_names(env_vars: object) -> set[str]:
     return names
 
 
-def codex_policy(spec: dict, approval_never: bool) -> ToolPolicy:
+def codex_policy(spec: dict, approval_never: bool, full_access: bool) -> ToolPolicy:
     """enabled_tools / disabled_tools, default_tools_approval_mode and tools.<name>.approval_mode.
 
-    Modes: auto runs without asking. writes is read as "ask only for tools that change
-    something" (an assumption; the reference lists the value without defining it). prompt and
-    approve ask. With approval_policy = never and no mode set, Codex does not ask.
+    Semantics follow the openai/codex source (codex-rs, December 2026):
+      approve  never asks.
+      prompt   always asks.
+      writes   asks unless the server marks the tool read-only.
+      auto     the default. Asks unless the server marks the tool read-only, or marks it
+               neither destructive nor open-world.
+    On top of that, approval_policy = never with no sandbox (danger-full-access) approves every
+    call, and approval_policy = never with a sandbox refuses every call that would need approval.
+
+    shrapnel cannot see the server's annotations, so it treats a tool as read-only when the
+    catalogue or its name says it only reads. A server that labels a sending tool read-only
+    would get past auto and writes; that is a known limit.
     """
     enabled = [t for t in spec.get("enabled_tools") or [] if isinstance(t, str)] if isinstance(spec.get("enabled_tools"), list) else None
-    disabled = [t for t in spec.get("disabled_tools") or [] if isinstance(t, str)]
+    disabled = [t for t in spec.get("disabled_tools") or [] if isinstance(t, str)] if isinstance(spec.get("disabled_tools"), list) else []
     tools = spec.get("tools") if isinstance(spec.get("tools"), dict) else {}
     default_mode = spec.get("default_tools_approval_mode")
 
@@ -160,56 +171,75 @@ def codex_policy(spec: dict, approval_never: bool) -> ToolPolicy:
         if named and (match_any(tool, disabled) or (enabled is not None and not match_any(tool, enabled))):
             return BLOCKED
         t = tools.get(tool) if named else None
-        mode = t.get("approval_mode") if isinstance(t, dict) and t.get("approval_mode") else default_mode
-        if mode == "auto" or (mode is None and approval_never):
+        mode = (t.get("approval_mode") if isinstance(t, dict) else None) or default_mode or "auto"
+        if mode == "approve" or (approval_never and full_access):
             return AUTO
-        if mode == "writes":
-            return AUTO if caps and caps <= {READ} else ASKS
-        return ASKS
+        read_only = bool(caps) and caps <= {READ}
+        needs_approval = mode == "prompt" or not read_only
+        if not needs_approval:
+            return AUTO
+        return BLOCKED if approval_never else ASKS
 
     mentioned = sorted(set((enabled or []) + disabled + [k for k in tools if isinstance(k, str)]))
     return ToolPolicy(state=state, mentioned=mentioned, allowlist_only=enabled is not None)
 
 
-def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: Path, approval_never: bool) -> None:
+def codex_server(
+    ctx: ScanContext,
+    profile: AgentProfile,
+    name: str,
+    spec: dict,
+    scope: str,
+    path: Path,
+    approval_never: bool,
+    full_access: bool,
+) -> McpServer:
+    """Build and assess one server from a config.toml table or a plugin's .mcp.json entry."""
+    url = spec.get("url")
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    headers = {}
+    for key in ("http_headers", "headers"):
+        if isinstance(spec.get(key), dict):
+            headers.update(spec[key])
+    inline = sorted(k for k, v in env.items() if looks_like_inline_secret(k, v))
+    inline += sorted(f"header:{k}" for k, v in headers.items() if looks_like_inline_secret(k, v) or bearer_in_header(v))
+    if isinstance(url, str) and url_has_credential(url):
+        inline.append("url")
+    oauth = spec.get("oauth") if isinstance(spec.get("oauth"), dict) else {}
+    if looks_like_inline_secret("client_secret", oauth.get("client_secret")):
+        inline.append("oauth.client_secret")
+
+    policy = codex_policy(spec, approval_never, full_access)
+    server = McpServer(
+        agent=AGENT,
+        name=str(name),
+        scope=scope,
+        source=ctx.show(path),
+        transport="http" if isinstance(url, str) else "stdio",
+        target=scrub_url(url) if isinstance(url, str) else command_line(spec.get("command"), spec.get("args")),
+        env_keys=sorted(set(env.keys()) | _env_var_names(spec.get("env_vars"))),
+        inline_secret_keys=inline,
+        enabled=spec.get("enabled", True) is not False,
+    )
+    assess(server, policy)
+    server.auto_approved = policy.state("*", set()) == AUTO
+    profile.mcp_servers.append(server)
+    if inline:
+        ctx.add(
+            "SH002",
+            Severity.HIGH,
+            AGENT,
+            f"MCP server '{name}' has a credential written into its config",
+            f"Keys holding literal values: {', '.join(inline)}. Use bearer_token_env_var or env_vars instead.",
+            path,
+        )
+    return server
+
+
+def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: Path, never: bool, full: bool) -> None:
     servers = cfg.get("mcp_servers")
     if not isinstance(servers, dict):
         return
     for name, spec in servers.items():
-        if not isinstance(spec, dict):
-            continue
-        url = spec.get("url")
-        env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
-        headers = spec.get("http_headers") if isinstance(spec.get("http_headers"), dict) else {}
-        inline = sorted(k for k, v in env.items() if looks_like_inline_secret(k, v))
-        inline += sorted(f"header:{k}" for k, v in headers.items() if looks_like_inline_secret(k, v) or bearer_in_header(v))
-        if isinstance(url, str) and url_has_credential(url):
-            inline.append("url")
-        oauth = spec.get("oauth") if isinstance(spec.get("oauth"), dict) else {}
-        if looks_like_inline_secret("client_secret", oauth.get("client_secret")):
-            inline.append("oauth.client_secret")
-
-        policy = codex_policy(spec, approval_never)
-        server = McpServer(
-            agent=AGENT,
-            name=str(name),
-            scope=scope,
-            source=ctx.show(path),
-            transport="http" if isinstance(url, str) else "stdio",
-            target=scrub_url(url) if isinstance(url, str) else command_line(spec.get("command"), spec.get("args")),
-            env_keys=sorted(set(env.keys()) | _env_var_names(spec.get("env_vars"))),
-            inline_secret_keys=inline,
-            enabled=spec.get("enabled", True) is not False,
-        )
-        assess(server, policy)
-        server.auto_approved = policy.state("*", set()) == AUTO
-        profile.mcp_servers.append(server)
-        if inline:
-            ctx.add(
-                "SH002",
-                Severity.HIGH,
-                AGENT,
-                f"MCP server '{name}' has a credential written into its config",
-                f"Keys holding literal values: {', '.join(inline)}. Use bearer_token_env_var or env_vars instead.",
-                path,
-            )
+        if isinstance(spec, dict):
+            codex_server(ctx, profile, str(name), spec, scope, path, never, full)

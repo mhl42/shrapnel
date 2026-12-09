@@ -59,7 +59,7 @@ MEDIUM    1 secret-named environment variable is inherited by agents started fro
 | SH003 | An allow rule that approves arbitrary code or network use, such as `Bash`, `Bash(curl:*)`, `Bash(python *)`, or Cursor `Shell(*)` |
 | SH004 | A repository can start MCP servers without review (`enableAllProjectMcpServers`) |
 | SH005 | A hook in a shared repository settings file runs a command on every teammate's machine |
-| SH006 | MCP server tools run without asking (allow rules, Codex `approval_mode = "auto"`, Gemini `trust`) |
+| SH006 | MCP server tools run without asking (allow rules, Codex `approval_mode = "approve"`, Gemini `trust`) |
 | SH007 | Shell commands are not confined by a sandbox |
 | SH008 | Unrestricted network access from inside the sandbox |
 | SH009 | Credential files the agent can read: cloud keys, SSH keys, registry tokens, `.env` files, agent logins |
@@ -97,6 +97,13 @@ Each capability is then checked against the agent's rules: it runs without askin
 }
 ```
 
+Codex decides per tool, using the server's own labels. `approve` never asks. `prompt` always asks. `auto` (the default) and `writes` ask for anything the server does not mark as read-only. With `approval_policy = "never"`, Codex approves every MCP call when there is no sandbox, and refuses calls that need approval when there is one. shrapnel cannot see the server's labels, so it treats a tool as read-only only when the catalogue or the tool name says so. To keep a Codex server but drop its sending tools:
+
+```toml
+[mcp_servers.gmail]
+disabled_tools = ["send_email", "create_filter*"]
+```
+
 Tool names change, and the catalogue is small. Pull requests that add a server should link the page the tool names come from.
 
 ## What it reads
@@ -104,7 +111,7 @@ Tool names change, and the catalogue is small. Pull requests that add a server s
 | Agent | Files | Coverage |
 | --- | --- | --- |
 | Claude Code | managed settings, `~/.claude/settings.json`, `.claude/settings.json`, `.claude/settings.local.json`, `~/.claude.json`, `.mcp.json`, `~/.claude/plugins/` | Permission mode, allow, ask and deny rules, additional directories, sandbox, network allowlist, hooks, MCP servers and their approval, `disabledMcpServers`, and enabled plugins with the MCP servers and hooks they add |
-| Codex | `$CODEX_HOME/config.toml`, `.codex/config.toml` | Approval policy, sandbox mode or permission profile, writable roots, network, hooks, MCP servers and tool approval modes |
+| Codex | `$CODEX_HOME/config.toml`, `.codex/config.toml`, `$CODEX_HOME/plugins/cache/` | Approval policy, sandbox mode or permission profile, writable roots, network, hooks, MCP servers and tool approval modes, and plugins with the MCP servers and hooks they add, including per-plugin server settings |
 | Cursor | `~/.cursor/mcp.json`, `.cursor/mcp.json`, `~/.cursor/cli-config.json` | MCP servers and Cursor CLI allow rules. Editor auto-run settings are not read yet |
 | Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | MCP servers, `trust`, auto-accept and sandbox flags |
 | VS Code | `.vscode/mcp.json` | MCP servers only |
