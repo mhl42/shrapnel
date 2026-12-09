@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
 from ..context import ScanContext
 from ..model import McpServer, Severity
 from ..util import bearer_in_header, command_line, looks_like_inline_secret, scrub_url, url_has_credential
@@ -46,9 +47,11 @@ def parse_servers(
             target=target,
             env_keys=sorted(env.keys()),
             inline_secret_keys=inline,
-            auto_approved=bool(spec.get("trust") is True or spec.get("alwaysAllow") or spec.get("autoApprove")),
             enabled=not bool(spec.get("disabled")),
         )
+        policy = generic_policy(spec)
+        assess(server, policy)
+        server.auto_approved = policy.state("*", set()) == AUTO
         out.append(server)
         if inline:
             ctx.add(
@@ -62,3 +65,26 @@ def parse_servers(
                 source,
             )
     return out
+
+
+def _names(value: object) -> list[str]:
+    return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+
+
+def generic_policy(spec: dict) -> ToolPolicy:
+    """Per-server keys some clients use: trust (Gemini), alwaysAllow / autoApprove (tool lists),
+    includeTools / excludeTools (Gemini allow and block lists)."""
+    trusted = spec.get("trust") is True or spec.get("autoApprove") is True
+    auto_tools = _names(spec.get("alwaysAllow")) + _names(spec.get("autoApprove"))
+    include = _names(spec.get("includeTools"))
+    exclude = _names(spec.get("excludeTools"))
+
+    def state(tool: str, caps: set[str]) -> str:
+        named = tool != "*"
+        if named and (match_any(tool, exclude) or (include and not match_any(tool, include))):
+            return BLOCKED
+        if trusted or (named and match_any(tool, auto_tools)):
+            return AUTO
+        return ASKS
+
+    return ToolPolicy(state=state, mentioned=sorted(set(auto_tools + include + exclude)), allowlist_only=bool(include))

@@ -34,6 +34,23 @@ class McpServer:
     inline_secret_keys: list[str] = field(default_factory=list)
     auto_approved: bool = False
     enabled: bool = True
+    # What the server can do. Filled in by capabilities.assess().
+    kind: str = ""  # e.g. "email", "payments"; empty when unknown
+    tools_known: bool = False  # True when the tool list comes from the built-in catalogue
+    # capability -> "auto" (runs without asking), "asks", or "blocked", with the tools behind it
+    capabilities: dict[str, dict] = field(default_factory=dict)
+    plugin: str = ""  # plugin that provides this server, if any
+    note: str = ""  # catalogue note about this server
+
+
+@dataclass
+class Plugin:
+    agent: str
+    name: str  # name@marketplace
+    enabled: bool
+    path: str
+    mcp_servers: list[str] = field(default_factory=list)
+    hook_count: int = 0
 
 
 @dataclass
@@ -54,8 +71,10 @@ class AgentProfile:
     network: str = "unknown"
     allow_rules: list[str] = field(default_factory=list)
     deny_rules: list[str] = field(default_factory=list)
+    ask_rules: list[str] = field(default_factory=list)
     hooks: list[Hook] = field(default_factory=list)
     mcp_servers: list[McpServer] = field(default_factory=list)
+    plugins: list[Plugin] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 

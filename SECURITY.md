@@ -26,5 +26,6 @@ These are not vulnerabilities, but we want to hear about them as bugs:
 
 ## Known limits
 
+- What an MCP server can do comes from a small catalogue, from tool names in the agent's rules, or from a guess based on the server's name. shrapnel never lists a server's live tools, so a server that is renamed or wrapped can be misjudged.
 - shrapnel reads configuration files. It cannot see command-line flags, server-managed policy, or settings stored in an application database.
 - Secret detection is based on key names and known token shapes. A credential stored under an unremarkable key name in an unusual format can be missed by SH002. It is still never printed, because shrapnel prints key names, not values.

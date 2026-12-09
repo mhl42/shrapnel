@@ -12,6 +12,8 @@ from pathlib import Path
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, Severity
 from ..util import read_json
+from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
+from . import plugins
 from .mcp_json import parse_servers
 
 AGENT = "Claude Code"
@@ -90,6 +92,7 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
                 path,
             )
     profile.deny_rules.extend(r for r in perms.get("deny", []) or [] if isinstance(r, str))
+    profile.ask_rules.extend(r for r in perms.get("ask", []) or [] if isinstance(r, str))
 
     for d in perms.get("additionalDirectories", []) or []:
         if not isinstance(d, str):
@@ -213,20 +216,48 @@ def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_pro
             s.enabled = bool(all_on) or (isinstance(approved, list) and s.name in approved)
             servers.append(s)
 
+    servers += plugins.scan(ctx, profile, layers)
+
+    disabled = set()
+    for scope in ("managed", "local", "project", "user"):
+        lst = (layers.get(scope) or {}).get("disabledMcpServers")
+        disabled |= {x for x in lst or [] if isinstance(x, str)}
+
     mode, _ = _get(layers, "permissions", "defaultMode", order=("managed", "user"))
     for s in servers:
-        prefix = f"mcp__{s.name}"
-        if mode == "bypassPermissions" or any(
-            r == prefix or r.startswith(prefix + "__") for r in profile.allow_rules
-        ):
-            s.auto_approved = True
-            ctx.add(
-                "SH006",
-                Severity.MEDIUM,
-                AGENT,
-                f"Tools of MCP server '{s.name}' run without asking",
-                "Whatever this server can do (send messages, change records, move money) an "
-                "injected instruction can do too, with no prompt.",
-                s.source,
-            )
+        if s.name in disabled:
+            s.enabled = False
+        prefix = "mcp__" + (f"plugin_{_sanitize(s.plugin)}_{_sanitize(s.name)}" if s.plugin else s.name)
+        policy = claude_policy(prefix, profile.allow_rules, profile.deny_rules, profile.ask_rules, mode)
+        assess(s, policy)
+        s.auto_approved = policy.state("*", set()) == AUTO
     profile.mcp_servers = servers
+
+
+def _sanitize(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def claude_policy(prefix: str, allow: list[str], deny: list[str], ask: list[str], mode: str | None) -> ToolPolicy:
+    """Claude Code rules for one server: mcp__<server>, mcp__<server>__*, mcp__<server>__<tool glob>."""
+
+    def split(rules: list[str]) -> tuple[bool, list[str]]:
+        whole = any(r in (prefix, prefix + "__*") for r in rules)
+        tools = [r[len(prefix) + 2:] for r in rules if r.startswith(prefix + "__") and r != prefix + "__*"]
+        return whole, tools
+
+    allow_all, allow_tools = split(allow)
+    deny_all, deny_tools = split(deny)
+    ask_all, ask_tools = split(ask)
+
+    def state(tool: str, caps: set[str]) -> str:
+        named = tool != "*"
+        if deny_all or (named and match_any(tool, deny_tools)):
+            return BLOCKED
+        if ask_all or (named and match_any(tool, ask_tools)):
+            return ASKS
+        if mode in ("bypassPermissions", "auto") or allow_all or (named and match_any(tool, allow_tools)):
+            return AUTO
+        return BLOCKED if mode == "dontAsk" else ASKS
+
+    return ToolPolicy(state=state, mentioned=sorted(set(allow_tools + deny_tools + ask_tools)))

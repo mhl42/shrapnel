@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Severity
+from ..capabilities import ASKS, AUTO, BLOCKED, READ, ToolPolicy, assess, match_any
 from ..util import bearer_in_header, command_line, looks_like_inline_secret, read_toml, scrub_url, url_has_credential
 
 AGENT = "Codex"
@@ -117,7 +118,7 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
 
     for scope, path, cfg in layers:
         _hooks(ctx, profile, cfg, path)
-        _mcp(ctx, profile, cfg, scope, path)
+        _mcp(ctx, profile, cfg, scope, path, never)
     return profile
 
 
@@ -142,7 +143,35 @@ def _env_var_names(env_vars: object) -> set[str]:
     return names
 
 
-def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: Path) -> None:
+def codex_policy(spec: dict, approval_never: bool) -> ToolPolicy:
+    """enabled_tools / disabled_tools, default_tools_approval_mode and tools.<name>.approval_mode.
+
+    Modes: auto runs without asking. writes is read as "ask only for tools that change
+    something" (an assumption; the reference lists the value without defining it). prompt and
+    approve ask. With approval_policy = never and no mode set, Codex does not ask.
+    """
+    enabled = [t for t in spec.get("enabled_tools") or [] if isinstance(t, str)] if isinstance(spec.get("enabled_tools"), list) else None
+    disabled = [t for t in spec.get("disabled_tools") or [] if isinstance(t, str)]
+    tools = spec.get("tools") if isinstance(spec.get("tools"), dict) else {}
+    default_mode = spec.get("default_tools_approval_mode")
+
+    def state(tool: str, caps: set[str]) -> str:
+        named = tool != "*"
+        if named and (match_any(tool, disabled) or (enabled is not None and not match_any(tool, enabled))):
+            return BLOCKED
+        t = tools.get(tool) if named else None
+        mode = t.get("approval_mode") if isinstance(t, dict) and t.get("approval_mode") else default_mode
+        if mode == "auto" or (mode is None and approval_never):
+            return AUTO
+        if mode == "writes":
+            return AUTO if caps and caps <= {READ} else ASKS
+        return ASKS
+
+    mentioned = sorted(set((enabled or []) + disabled + [k for k in tools if isinstance(k, str)]))
+    return ToolPolicy(state=state, mentioned=mentioned, allowlist_only=enabled is not None)
+
+
+def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: Path, approval_never: bool) -> None:
     servers = cfg.get("mcp_servers")
     if not isinstance(servers, dict):
         return
@@ -160,13 +189,7 @@ def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: P
         if looks_like_inline_secret("client_secret", oauth.get("client_secret")):
             inline.append("oauth.client_secret")
 
-        tool_modes = {
-            t: (v.get("approval_mode") if isinstance(v, dict) else None)
-            for t, v in (spec.get("tools") or {}).items()
-        } if isinstance(spec.get("tools"), dict) else {}
-        default_mode = spec.get("default_tools_approval_mode")
-        auto = default_mode == "auto" or any(m == "auto" for m in tool_modes.values())
-
+        policy = codex_policy(spec, approval_never)
         server = McpServer(
             agent=AGENT,
             name=str(name),
@@ -176,9 +199,10 @@ def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: P
             target=scrub_url(url) if isinstance(url, str) else command_line(spec.get("command"), spec.get("args")),
             env_keys=sorted(set(env.keys()) | _env_var_names(spec.get("env_vars"))),
             inline_secret_keys=inline,
-            auto_approved=auto,
             enabled=spec.get("enabled", True) is not False,
         )
+        assess(server, policy)
+        server.auto_approved = policy.state("*", set()) == AUTO
         profile.mcp_servers.append(server)
         if inline:
             ctx.add(
@@ -187,15 +211,5 @@ def _mcp(ctx: ScanContext, profile: AgentProfile, cfg: dict, scope: str, path: P
                 AGENT,
                 f"MCP server '{name}' has a credential written into its config",
                 f"Keys holding literal values: {', '.join(inline)}. Use bearer_token_env_var or env_vars instead.",
-                path,
-            )
-        if auto:
-            which = "all tools" if default_mode == "auto" else ", ".join(t for t, m in tool_modes.items() if m == "auto")
-            ctx.add(
-                "SH006",
-                Severity.MEDIUM,
-                AGENT,
-                f"MCP server '{name}' runs {which} without asking",
-                "An injected instruction can call these tools with no prompt.",
                 path,
             )

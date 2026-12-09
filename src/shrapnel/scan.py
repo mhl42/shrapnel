@@ -9,12 +9,13 @@ from . import __version__
 from .agents import claude_code, codex, others
 from .context import ScanContext
 from .credentials import find_credential_files, secret_env_names
-from .model import AgentProfile, Report, Severity
+from .capabilities import ASKS, AUTO, HIGH_IMPACT, MONEY, SEND, label
+from .model import AgentProfile, McpServer, Report, Severity
 
 READERS = [claude_code.scan, codex.scan, others.scan_cursor, others.scan_gemini, others.scan_vscode]
 
 # Findings that mean the agent can take some action without asking.
-UNPROMPTED_RULES = {"SH001", "SH003", "SH006"}
+UNPROMPTED_RULES = {"SH001", "SH003", "SH006", "SH012"}
 
 
 def acts_unprompted(ctx: ScanContext, agent: str) -> bool:
@@ -27,6 +28,11 @@ def run(ctx: ScanContext) -> Report:
         profile = reader(ctx)
         if profile is not None:
             agents.append(profile)
+
+    for a in agents:
+        for server in a.mcp_servers:
+            if server.enabled:
+                mcp_findings(ctx, a.agent, server)
 
     creds = find_credential_files(ctx)
     env_names = secret_env_names(ctx)
@@ -74,3 +80,84 @@ def run(ctx: ScanContext) -> Report:
         secret_env_names=env_names,
         findings=ctx.findings,
     )
+
+
+def _join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _deny_hint(agent: str, server: McpServer, tools: list[str]) -> str:
+    if not tools:
+        return ""
+    if agent == "Claude Code":
+        prefix = f"mcp__plugin_{server.plugin}_{server.name}" if server.plugin else f"mcp__{server.name}"
+        rules = ", ".join(f'"{prefix}__{t}"' for t in tools[:6])
+        return f" To keep the rest of the server but block these tools, add {rules} to permissions.deny."
+    if agent == "Codex":
+        return f" To block these tools, add them to disabled_tools for this server: {', '.join(tools[:6])}."
+    if agent == "Gemini CLI":
+        return f" To block these tools, add them to excludeTools for this server: {', '.join(tools[:6])}."
+    return ""
+
+
+def mcp_findings(ctx: ScanContext, agent: str, server: McpServer) -> None:
+    """SH012 / SH013 from assessed capabilities, or SH006 when only the approval is known."""
+    where = f"MCP server '{server.name}'" + (f" from plugin '{server.plugin}'" if server.plugin else "")
+    by_state: dict[str, list[tuple[str, dict]]] = {AUTO: [], ASKS: []}
+    for cap in HIGH_IMPACT:
+        info = server.capabilities.get(cap)
+        if info and info["state"] in by_state:
+            by_state[info["state"]].append((cap, info))
+
+    def describe(items: list[tuple[str, dict]]) -> tuple[str, list[str], bool]:
+        words = _join([label(c, server.kind) for c, _ in items])
+        tools: list[str] = []
+        for _, i in items:  # most consequential capability first
+            tools += [t for t in i["tools"] if t and t not in tools]
+        guessed = all(i["basis"] == "guess" for _, i in items)
+        return words, tools, guessed
+
+    def evidence(tools: list[str], guessed: bool) -> str:
+        if guessed:
+            return (f" This is a guess from the server's name and address ({server.kind or 'unknown kind'}); "
+                    "shrapnel does not start servers, so it has not seen the tool list.")
+        return f" Tools: {', '.join(tools[:6])}{' and more' if len(tools) > 6 else ''}."
+
+    if by_state[AUTO]:
+        words, tools, guessed = describe(by_state[AUTO])
+        money = any(c == MONEY for c, _ in by_state[AUTO])
+        sev = Severity.CRITICAL if money else Severity.HIGH
+        if guessed:
+            sev = Severity.HIGH if money else Severity.MEDIUM
+        ctx.add(
+            "SH012",
+            sev,
+            agent,
+            f"{agent} can {'probably ' if guessed else ''}{words} through {where} without asking",
+            "An injected instruction can do this with no prompt."
+            + (" Sending is also how stolen data leaves." if any(c == SEND for c, _ in by_state[AUTO]) else "")
+            + evidence(tools, guessed) + (f" {server.note}" if server.note else "") + _deny_hint(agent, server, tools),
+            server.source,
+        )
+    elif server.auto_approved and not server.capabilities:
+        ctx.add(
+            "SH006",
+            Severity.MEDIUM,
+            agent,
+            f"Tools of {where} run without asking",
+            "shrapnel could not tell what this server does. Whatever it can do, an injected "
+            "instruction can do too, with no prompt.",
+            server.source,
+        )
+
+    if by_state[ASKS]:
+        words, tools, guessed = describe(by_state[ASKS])
+        ctx.add(
+            "SH013",
+            Severity.LOW,
+            agent,
+            f"{agent} can {'probably ' if guessed else ''}{words} through {where} after asking you",
+            "A prompt is the only check. Approving it in a hurry is enough." + evidence(tools, guessed)
+            + (f" {server.note}" if server.note else "") + _deny_hint(agent, server, tools),
+            server.source,
+        )

@@ -12,4 +12,7 @@ RULES: dict[str, str] = {
     "SH009": "Credential files the agent can read",
     "SH010": "Secret-named environment variables the agent inherits",
     "SH011": "Write access outside the project",
+    "SH012": "MCP server lets the agent send, pay, delete or change code without asking",
+    "SH013": "MCP server lets the agent send, pay, delete or change code after asking",
+    "SH014": "Plugin runs hook commands",
 }

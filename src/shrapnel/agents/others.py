@@ -59,16 +59,6 @@ def scan_gemini(ctx: ScanContext) -> AgentProfile | None:
             continue
         profile.config_files.append(ctx.show(path))
         servers = parse_servers(ctx, "Gemini CLI", data.get("mcpServers"), scope, path)
-        for s in servers:
-            if s.auto_approved:
-                ctx.add(
-                    "SH006",
-                    Severity.MEDIUM,
-                    "Gemini CLI",
-                    f"MCP server '{s.name}' is trusted, so its tools run without asking",
-                    "trust: true skips every confirmation for this server.",
-                    path,
-                )
         profile.mcp_servers += servers
         tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
         if tools.get("autoAccept") is True or data.get("autoAccept") is True:

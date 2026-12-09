@@ -28,7 +28,7 @@ shrapnel scan --fail-on high  # exit 1 in CI if anything high or critical turns 
 The default output, from the test fixture in `tests/test_scan.py`:
 
 ```text
-shrapnel 0.2.0 in my-project: 2 critical, 5 high, 7 medium, 1 low
+shrapnel 0.3.0 in my-project: 2 critical, 5 high, 7 medium, 1 low
 
 Claude Code  acts without asking · no sandbox · network open · 2 MCP servers (2 auto-approved)
   CRITICAL  Default mode is bypassPermissions
@@ -65,14 +65,45 @@ MEDIUM    1 secret-named environment variable is inherited by agents started fro
 | SH009 | Credential files the agent can read: cloud keys, SSH keys, registry tokens, `.env` files, agent logins |
 | SH010 | Secret-named environment variables that agents inherit (names only) |
 | SH011 | Write access outside the project, such as `~` added as a working directory |
+| SH012 | An MCP server lets the agent send, move money, delete or change code **without asking**, for example "Claude Code can send email through 'gmail' without asking" |
+| SH013 | The same, but each call asks you first. The prompt is the only check |
+| SH014 | An enabled plugin runs hook commands |
 
 Severity rises when an agent can act without asking, because then an injected instruction needs no help from you.
+
+## What MCP servers can do
+
+shrapnel never starts an MCP server, so it never sees a server's live tool list. It works out what a server can do from three sources, best first:
+
+1. **A catalogue of checked servers.** For these, the tool names come from the vendor's own documentation:
+
+    | Server | Matched by | Source |
+    | --- | --- | --- |
+    | Stripe | `mcp.stripe.com`, `@stripe/mcp` | [docs.stripe.com/mcp](https://docs.stripe.com/mcp) |
+    | GitHub | `api.githubcopilot.com/mcp`, `github-mcp-server` | [github/github-mcp-server](https://github.com/github/github-mcp-server) |
+    | Gmail (GongRzhe) | `server-gmail-autoauth-mcp` | [GongRzhe/Gmail-MCP-Server](https://github.com/GongRzhe/Gmail-MCP-Server) |
+
+2. **Tool names in your own config.** These are allow, deny and ask rules such as `mcp__gmail__send_email`, Codex `enabled_tools`, `disabled_tools` and per-tool `approval_mode`, and Gemini `includeTools` and `excludeTools`.
+3. **A guess from the server's name, URL or package.** For example, `gmail` suggests email and `slack` suggests messaging. Findings based on a guess say "probably" and say why.
+
+Each capability is then checked against the agent's rules: it runs without asking, it asks first, or it is blocked. For example, this server can still draft email, but it can no longer send email or create forwarding filters:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__gmail"],
+    "deny": ["mcp__gmail__send_email", "mcp__gmail__create_filter*"]
+  }
+}
+```
+
+Tool names change, and the catalogue is small. Pull requests that add a server should link the page the tool names come from.
 
 ## What it reads
 
 | Agent | Files | Coverage |
 | --- | --- | --- |
-| Claude Code | managed settings, `~/.claude/settings.json`, `.claude/settings.json`, `.claude/settings.local.json`, `~/.claude.json`, `.mcp.json` | Permission mode, allow rules, additional directories, sandbox, network allowlist, hooks, MCP servers and their approval |
+| Claude Code | managed settings, `~/.claude/settings.json`, `.claude/settings.json`, `.claude/settings.local.json`, `~/.claude.json`, `.mcp.json`, `~/.claude/plugins/` | Permission mode, allow, ask and deny rules, additional directories, sandbox, network allowlist, hooks, MCP servers and their approval, `disabledMcpServers`, and enabled plugins with the MCP servers and hooks they add |
 | Codex | `$CODEX_HOME/config.toml`, `.codex/config.toml` | Approval policy, sandbox mode or permission profile, writable roots, network, hooks, MCP servers and tool approval modes |
 | Cursor | `~/.cursor/mcp.json`, `.cursor/mcp.json`, `~/.cursor/cli-config.json` | MCP servers and Cursor CLI allow rules. Editor auto-run settings are not read yet |
 | Gemini CLI | `~/.gemini/settings.json`, `.gemini/settings.json` | MCP servers, `trust`, auto-accept and sandbox flags |
@@ -85,7 +116,8 @@ Config formats follow each vendor's documentation as of December 2026. Agents ch
 - **It never runs anything.** MCP servers are listed, not started. No network requests are made.
 - **It never records secret values.** Credentials appear as a key name, a file path or `<redacted>`. Paths under your home folder are shown as `~` so a report can be shared without your username.
 - **It does not judge intent.** shrapnel reports what an agent is allowed to do. It cannot tell whether an MCP server is malicious, and it does not scan tool descriptions or skills for injected text.
-- **It sees configuration, not runtime.** Settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), server-managed policy fetched at login, and state held inside an app's database are invisible to it.
+- **It sees configuration, not runtime.** It cannot see settings passed on the command line (`--dangerously-skip-permissions`, `--yolo`), server-managed policy fetched at login, claude.ai connectors that reach Claude Code from your account, or state held inside an app's database.
+- **It does not list a server's live tools.** What a server can do comes from the catalogue, your rules or a guess, as described above.
 
 ## Development
 

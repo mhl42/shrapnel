@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shrapnel"
-version = "0.2.0"
+version = "0.3.0"
 description = "A blast radius report for the AI coding agents on your machine"
 readme = "README.md"
 license = "MIT"

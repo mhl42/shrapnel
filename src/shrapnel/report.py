@@ -19,7 +19,7 @@ def _counts(report: Report) -> dict[str, int]:
     return counts
 
 
-UNPROMPTED_RULES = {"SH001", "SH003", "SH006"}
+UNPROMPTED_RULES = {"SH001", "SH003", "SH006", "SH012"}
 CROSS_AGENT_RULES = {"SH009", "SH010"}
 
 
@@ -43,6 +43,21 @@ def _agent_tags(report: Report, agent) -> list[str]:
         tags.append(f"{len(enabled)} MCP server{'s' if len(enabled) != 1 else ''}"
                     + (f" ({auto} auto-approved)" if auto else ""))
     return tags
+
+
+def _can_do(server) -> str:
+    from .capabilities import READ, label
+
+    if not server.capabilities:
+        return "unknown"
+    words = {"auto": "without asking", "asks": "after asking", "blocked": "blocked"}
+    parts = []
+    for cap, info in server.capabilities.items():
+        if cap == READ:
+            continue
+        mark = "?" if info["basis"] == "guess" else ""
+        parts.append(f"{label(cap, server.kind)}{mark}: {words[info['state']]}")
+    return "; ".join(parts) or "read only"
 
 
 def render_text(report: Report, top: int = 3) -> str:
@@ -124,11 +139,25 @@ def render_markdown(report: Report) -> str:
     if servers:
         w("## MCP servers")
         w("")
-        w("| Agent | Server | Scope | Enabled | Runs | Auto-approved | Env vars it gets |")
+        w("| Agent | Server | Scope | Enabled | Runs | Can do (without asking / after asking / blocked) | Env vars it gets |")
         w("| --- | --- | --- | --- | --- | --- | --- |")
         for s in servers:
-            w(f"| {_cell(s.agent)} | {_cell(s.name)} | {s.scope} | {'yes' if s.enabled else 'no'} | "
-              f"`{_cell(s.target)}` | {'yes' if s.auto_approved else 'no'} | {_cell(', '.join(s.env_keys) or '-')} |")
+            w(f"| {_cell(s.agent)} | {_cell(s.name)} | {_cell(s.scope)} | {'yes' if s.enabled else 'no'} | "
+              f"`{_cell(s.target)}` | {_cell(_can_do(s))} | {_cell(', '.join(s.env_keys) or '-')} |")
+        w("")
+        w("Capabilities come from a catalogue of checked servers where one matches, otherwise from tool names "
+          "in your rules, otherwise from a guess based on the server's name (marked with ?).")
+        w("")
+
+    plugins = [pl for a in report.agents for pl in a.plugins]
+    if plugins:
+        w("## Plugins")
+        w("")
+        w("| Agent | Plugin | Enabled | MCP servers | Hook commands | Location |")
+        w("| --- | --- | --- | --- | --- | --- |")
+        for pl in plugins:
+            w(f"| {_cell(pl.agent)} | {_cell(pl.name)} | {'yes' if pl.enabled else 'no'} | "
+              f"{_cell(', '.join(pl.mcp_servers) or '-')} | {pl.hook_count} | `{_cell(pl.path)}` |")
         w("")
 
     hooks = [h for a in report.agents for h in a.hooks]
