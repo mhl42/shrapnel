@@ -18,6 +18,7 @@ from shrapnel.redact import (
     SECRET_VALUE,
     args_have_credential,
     bearer_in_header,
+    cut_shown,
     looks_like_inline_secret,
     rule_has_credential,
     scrub_args,
@@ -738,6 +739,62 @@ def test_a_rule_keeps_its_closing_pattern():
     assert scrub_rule(f"Bash(GH_TOKEN={S} gh api:*)") == "Bash(GH_TOKEN=<redacted> gh api:*)"
     assert scrub_rule(f"Bash(export API_KEY={S}:*)") == "Bash(export API_KEY=<redacted>:*)"
     assert rule_has_credential(f"Bash(mysql -uroot -p{S}:*)")
+
+
+# ---------------------------------------------------------------- a text that is cut
+
+SHAPED = "gh" + "p_" + "Zq7xK9mP4wT2" + "vB8nR5cL1hD3" + "Jf6gY0sWe2Uk"  # made up, with the shape of a GitHub token
+
+
+@pytest.mark.parametrize("pad", range(0, 45, 4))
+def test_a_text_cut_inside_a_token_shows_none_of_it(tmp_path, pad):
+    # A finding's title holds the first 60 characters of a hook command or a rule, and a prompt
+    # hook is listed by its first 80. A token in a host name, after a URL in the same word or in
+    # front of a secret key is left to the last pass over the report, and after a cut what is
+    # left of it has no shape for that pass to find. `pad` moves the token through the cut.
+    out = "o" * pad + "ut"
+    commands = [f"notify -o {out} --cfg '{{\"u\":\"https://x.example\",\"t\":\"{SHAPED}\"}}'", f"curl -o {out} -s --retry 2 https://{SHAPED}.example/health",
+                f"notify -o {out} '{{\"id\":\"{SHAPED}\",\"token\":\"abc\"}}'", f"curl -o {out} -u {SHAPED}:x https://x.example"]
+    prompt = f"Before you stop, write {out} and check that {{\"api\":\"https://api.example\",\"key\":\"{SHAPED}\"}} still works."
+    home, proj = tmp_path / "home", tmp_path / "proj"
+    write(proj / ".claude" / "settings.json", {
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": c} for c in commands] + [{"type": "prompt", "prompt": prompt}]}]},
+        "permissions": {"allow": [f"Bash(curl -o {out} -u admin:{S} https://{SHAPED}.example)"]},
+    })
+    write(home / ".codex" / "config.toml", 'model = "x"\n')
+    write(proj / ".codex" / "hooks.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": commands[1]}]}]}})
+    write(home / ".gemini" / "settings.json", {"tools": {"allowed": [f"run_shell_command(curl -o {out} -u admin:{S} https://{SHAPED}.example)"]}})
+    report = scan(home, proj)
+    titles = [f.title for f in report.findings]
+    assert sum(t.startswith("Repository hook on Stop runs ") for t in titles) == 6
+    assert any(t.startswith("Permission rule ") for t in titles) and any(t.startswith("tools.allowed entry ") for t in titles)
+    for text in (render_text(report, top=99), render_markdown(report), json.dumps(report.to_dict())):
+        assert SHAPED[:8] not in text
+
+
+@pytest.mark.parametrize("pad", [0, 30, 59])
+def test_a_token_that_starts_before_the_cut_is_hidden_wherever_its_shape_shows(pad):
+    late = "sk-" + "a" * 200 + "7" + "b" * 20  # its digit, which makes it a token, comes 204 characters in
+    text = " " * pad + late + " and more" * 10000
+    assert cut_shown(text, 60) == (" " * pad + "<redacted>" + " and more" * 10)[:60]
+    assert cut_shown(" " * pad + SHAPED + " and more", 80) == " " * pad + "<redacted> and more"
+
+
+@pytest.mark.parametrize("filler", [0, 6, 10])
+def test_a_long_token_hidden_before_the_cut_pulls_no_part_of_another_into_the_title(tmp_path, filler):
+    # A hidden token is shorter than the token, so what follows it moves forward. Here a made-up
+    # JWT of 420 characters is hidden, and a token that started 440 characters in is then inside
+    # the first 60. It is hidden too, as the whole text is read before the cut.
+    jwt = "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "J" + ("a1B2c3D4e5F6g7H8" * 22)[:330] + "." + ("Q7rT9uV1wX3yZ5" * 6)[:65] + "x" * filler
+    command = "notify '{\"a\":\"" + jwt + "\",\"b\":\"" + SHAPED + "\",\"token\":\"abc\"}'"
+    assert SHAPED[:8] not in cut_shown(scrub_text(command), 60)
+    home, proj = tmp_path / "home", tmp_path / "proj"
+    write(proj / ".claude" / "settings.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}})
+    write(home / ".claude" / "settings.json", {})
+    report = scan(home, proj)
+    assert any(f.title.startswith("Repository hook on Stop runs ") for f in report.findings)
+    for text in (render_text(report, top=99), render_markdown(report), json.dumps(report.to_dict())):
+        assert SHAPED[:8] not in text
 
 
 # ---------------------------------------------------------------- time

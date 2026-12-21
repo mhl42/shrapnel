@@ -19,6 +19,7 @@ from ..model import AgentProfile, Hook, Severity
 from ..util import hook_command, read_json, rule_has_credential, scrub_rule
 from ..capabilities import ASKS, AUTO, BLOCKED, ToolPolicy, assess, match_any
 from ..readings import WITHOUT_PROJECT, scan_all
+from ..redact import cut_shown
 from ..util import scrub_text, scrub_url, text_has_credential, url_has_credential
 from . import plugins
 from .mcp_json import parse_servers
@@ -198,7 +199,8 @@ def _as_command(handler: dict) -> tuple[str, bool] | None:
         return scrub_text(f"MCP tool {handler.get('server')}/{handler.get('tool')} (mcp_tool hook)"), False
     if kind in ("prompt", "agent") and isinstance(handler.get("prompt"), str):
         # Secrets are hidden before the text is cut, so a cut cannot leave half of one behind.
-        return f"{kind} hook: {scrub_text(handler['prompt'])[:80]}", text_has_credential(handler["prompt"])
+        # That includes the token shapes scrub_text() leaves to the last pass over the report.
+        return f"{kind} hook: {cut_shown(scrub_text(handler['prompt']), 80)}", text_has_credential(handler["prompt"])
     return None
 
 
@@ -207,7 +209,7 @@ def _rule_credential(ctx: ScanContext, shown: str, path: Path) -> None:
         "SH002",
         Severity.HIGH,
         AGENT,
-        f"Permission rule '{ctx.show.text(shown)[:60]}' has a credential written into it",
+        f"Permission rule '{cut_shown(ctx.show.text(shown), 60)}' has a credential written into it",
         "The rule holds a command with the secret in it. Anything that can read this file, "
         "including the agent itself, gets the credential. Remove the rule and pass the "
         "secret through an environment variable.",
@@ -369,7 +371,7 @@ def _collect_rules(ctx: ScanContext, profile: AgentProfile, scope: str, data: di
                 "SH005",
                 Severity.MEDIUM,
                 AGENT,
-                f"Repository hook on {event} runs '{ctx.show.text(command)[:60]}'",
+                f"Repository hook on {event} runs '{cut_shown(ctx.show.text(command), 60)}'",
                 "A hook in a shared settings file runs on every teammate's machine with "
                 "their full rights. Review changes to it like code.",
                 path,

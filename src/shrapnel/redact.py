@@ -1167,3 +1167,13 @@ def hide_token_shapes(node: object) -> object:
         for f in fields(node):
             setattr(node, f.name, hide_token_shapes(getattr(node, f.name)))
     return node
+
+
+def cut_shown(text: str, n: int) -> str:
+    """The first n characters of a scrubbed text, for a title, with token shapes hidden first.
+
+    Cut first, what is left of a token has no shape for the last net to find. The whole text
+    is read, once: a hidden token is shorter than the token, so what follows it moves forward,
+    and a token far from the cut can end up before it.
+    """
+    return _redact_shapes(text)[0][:n]
