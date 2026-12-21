@@ -410,6 +410,7 @@ def test_hostile_input_does_not_stall_the_scrubber():
         "a;curl -u b:c " * 10000, "a;curl " * 20000, "a&&sudo;mysql|" * 20000,
         "x://h,y://a:b@h " * 12000, "x://h," + "y://a:b@" * 25000,
         "x://a@" * 20000, "x://a:b@h," * 15000, "x://" + "a@" * 100000 + "/", "x://h/" + "y://" * 50000 + "@",
+        '{"u":"https://h",' + '"token":"a",' * 15000, '"https://h"' + "token:'" * 30000, '"https://h"' + 'token="a\\"' * 20000, '"https://h",' + "token=" * 60000,
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -696,6 +697,58 @@ def test_a_pointer_in_a_later_login_stays_as_written():
     assert not text_has_credential("tool https://${USER}:${PASS}@h1,https://${USER}:${PASS}@h2")
     # Nothing expands $NAME in an argument list, so there it is hidden.
     assert scrub_args(["tool", "https://a.example/x,https://u:$PASS@h2"]) == ["tool", "https://a.example/x,https://<redacted>@h2"]
+
+
+AFTER_A_URL = [
+    ('{"baseUrl":"https://api.example.com","apiKey":"%s"}' % S, '{"baseUrl":"https://api.example.com","apiKey":<redacted>'),
+    ('{"url":"https://db.example/x","user":"bob","password":"hunter2"}', '{"url":"https://db.example/x","user":"bob","password":<redacted>'),
+    ('{"a":"https://h1.example","b":"https://auth.internal:8443/x","token":"%s","c":1}' % S,
+     '{"a":"https://h1.example","b":"https://auth.internal:8443/x","token":<redacted>'),
+    ("{'url':'https://h.example','api_key':'%s'}" % S, "{'url':'https://h.example','api_key':<redacted>"),
+    ('{"type":"http","url":"https://api.example.com/mcp/","headers":{"Authorization":"Bearer %s"}}' % S,
+     '{"type":"http","url":"https://api.example.com/mcp/","headers":{"Authorization":<redacted>'),
+]
+
+
+@pytest.mark.parametrize("blob,shown", AFTER_A_URL)
+def test_a_key_after_a_url_in_the_same_word_hides_its_value(blob, shown):
+    quote = '"' if "'" in blob else "'"
+    text = f"mcp-tool --config {quote}{blob}{quote}"
+    assert scrub_text(text) == f"mcp-tool --config {quote}{shown}{quote}"
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash(mcp-tool --config {quote}{shown}{quote})"
+    assert scrub_args(["node", "server.js", "--config", blob]) == ["node", "server.js", "--config", shown]
+    assert args_have_credential("node", ["server.js", "--config", blob])
+
+
+def test_a_key_after_a_url_without_json_around_it():
+    assert scrub_text(f'mcp-tool --url="https://h.example";token="{S}"') == 'mcp-tool --url="https://h.example";token=<redacted>'
+    assert scrub_text(f"tool 'https://h.example',token:'{S}'") == "tool 'https://h.example',token:<redacted>"
+
+
+@pytest.mark.parametrize("pair", [
+    '"tokens":5', '"apiKeyName":"primary"', '"maxTokens":4096', '"password":""', '"password":null', '"apiKey":"${API_KEY}"', '"apiKey":"<your-api-key>"',
+    '"passwordFile":"/run/secrets/pw"', '"tokenUrl":"https://login.example.com/oauth/token"', '"credentials":"include"', '"auth":"oauth2-client-credentials"',
+    '"password":"changeme"', '"sessionToken":"abc123"', '"primaryKey":"customer_account_id"', '"token_type":"Bearer"', '"secretName":"prod/db"',
+    '"Authorization":"Bearer ${GITHUB_TOKEN}"', '"Authorization":"Bearer"', '"Authorization":"Basic realm"',
+])
+def test_what_follows_a_url_and_is_no_credential_stays_as_written(pair):
+    # After a URL a key is less certain than in front of it. A word, a number, a pointer, a
+    # placeholder and a path are left as they were.
+    text = "mcp-tool --config '{\"url\":\"https://h.example\"," + pair + "}'"
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    blob = '{"url":"https://h.example",' + pair + "}"
+    assert scrub_args(["node", "server.js", "--config", blob]) == ["node", "server.js", "--config", blob]
+
+
+def test_a_key_after_a_url_only_adds_to_what_is_hidden():
+    # The URL in front is scrubbed as before. Where the old reading took part of the value for
+    # the URL's login, or hid the query, nothing it hid comes back.
+    assert scrub_text('x \'{"url":"https://u:%s@h.example/x?t=1","apiKey":"%s"}\'' % (S, S)) == 'x \'{"url":"https://<redacted>@h.example/x?<redacted>\''
+    assert scrub_text('x \'{"url":"https://h.example:8080","token":"abc@%s"}\'' % S) == 'x \'{"url":"https://<redacted>\''
+    assert scrub_text('x \'{"a":"https://h1.example/x","b":"https://u:%s@h2.example","apiKey":"%s"}\'' % (S, S)) == \
+        'x \'{"a":"https://h1.example/x","b":"https://<redacted>@h2.example","apiKey":<redacted>\''
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():

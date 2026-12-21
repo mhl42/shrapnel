@@ -506,6 +506,22 @@ def _password_key(key: str) -> bool:
     return bool(words) and (any(p in w for w in words for p in _PASSWORD_WORDS) or words[-1] in ("PWD", "PASS"))
 
 
+def _credential(key: str, value: str) -> bool:
+    """Where a key is less certain than in `KEY=value`: does its value look like a credential?
+
+    It does when it would be reported and is random, or stands under a name that says
+    password, as after a name and a colon. A word, a number, a pointer, a placeholder and a
+    path do not, so `"tokens":5` and `"apiKeyName":"primary"` stay as written there. In
+    "Bearer <token>" the token is the value.
+    """
+    scheme, space, rest = value.partition(" ")
+    if space and rest.strip() and scheme.upper() in _SCHEMES:
+        value = rest.strip()
+    if len(value) < 7 and not _password_key(key):
+        return False  # shorter than any value reported under a name that does not say password
+    return (_password_key(key) or not _readable(value)) and looks_like_inline_secret(key, value)
+
+
 @lru_cache(maxsize=4096)
 def _secret_flag(word: str) -> bool:
     """A bare flag whose next argument is a credential: --token, --api-key, --passphrase, --key."""
@@ -650,10 +666,16 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         if len(probe) != len(word):
             probe = word
     scheme = _SCHEME.search(word) if "://" in word else None
+    # {"url":"https://h","apiKey":"..."}: a URL in quotes ends at the quote that closes it.
+    closed = min((at for at in (word.find(q, scheme.end()) for q in "\"'") if at >= 0), default=len(word)) if scheme else 0
+    after_url = None  # where the value of a key after such a URL starts
     readable_tail = False
     for run in _KEY_RUN.finditer(probe):
         if scheme and run.start() >= scheme.start():
-            break  # inside a URL the colons belong to it: auth.example.com:8443
+            if closed == len(word):
+                break  # inside a URL the colons belong to it: auth.example.com:8443
+            if run.start() < closed:
+                continue
         end = run.end()
         quoted = end < len(word) and word[end] in "\"'"
         if quoted:
@@ -662,6 +684,14 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
             continue
         key = run.group(0)
         if not (_secret_key(key) or (key.startswith("-") and _secret_flag(key))):  # --key=... as --key ...
+            continue
+        if scheme and run.start() > closed:
+            # What follows a URL was read as part of it, so a key there is new ground. It counts
+            # when its value is in quotes and looks like a credential, and then ends the search.
+            close = _closing_quote(word, end + 1) if word[end + 1:end + 2] in ("\"", "'") else -1
+            if close > 0 and _credential(key, word[end + 2:close]):
+                after_url = end + 1
+                break
             continue
         if readable_tail and word[end] == ":" and not _password_key(key):
             continue  # part of a value already found readable
@@ -687,6 +717,12 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         return word[:end + 1] + REDACTED, looks_like_inline_secret(key, _bare(value))
     if scheme:
         url, found = _scrub_url(word[scheme.start():], text=True)
+        if after_url is not None:
+            # The value is hidden to the end of the word. What stands in front of it is shown as
+            # the reading above shows it, and where the two differ nothing after the scheme is.
+            front = _scrub_url(word[scheme.start():after_url], text=True)[0]
+            front = front if url.startswith(front) else scheme.group(0)
+            url, found = front if front.endswith(REDACTED) else front + REDACTED, True
         # https://name:password@h1,https://name:password@h2: that was the reading of one URL. A login
         # on a later URL in the word is hidden as the first one is, and its password is reported,
         # also where the reading above hid it as part of the first URL. A pointer stays as written.
