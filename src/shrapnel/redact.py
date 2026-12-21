@@ -669,6 +669,7 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
     # {"url":"https://h","apiKey":"..."}: a URL in quotes ends at the quote that closes it.
     closed = min((at for at in (word.find(q, scheme.end()) for q in "\"'") if at >= 0), default=len(word)) if scheme else 0
     after_url = None  # where the value of a key after such a URL starts
+    backslash = "\\" in word
     readable_tail = False
     for run in _KEY_RUN.finditer(probe):
         if scheme and run.start() >= scheme.start():
@@ -680,19 +681,30 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         quoted = end < len(word) and word[end] in "\"'"
         if quoted:
             end += 1  # "password":"..."
+        escaped = backslash and word.startswith('\\"', end)
+        if escaped:
+            end += 2  # {\"password\":\"...\"} inside double quotes
         if end >= len(word) or word[end] not in "=:" or word.startswith(("::", "://"), end):
             continue
         key = run.group(0)
         if not (_secret_key(key) or (key.startswith("-") and _secret_flag(key))):  # --key=... as --key ...
             continue
-        if scheme and run.start() > closed:
-            # What follows a URL was read as part of it, so a key there is new ground. It counts
-            # when its value is in quotes and looks like a credential, and then ends the search.
-            close = _closing_quote(word, end + 1) if word[end + 1:end + 2] in ("\"", "'") else -1
-            if close > 0 and _credential(key, word[end + 2:close]):
+        if escaped or (scheme and run.start() > closed):
+            # A key between escaped quotes was not read at all, and what follows a URL was read as
+            # part of it, so both are new ground. Such a key counts when its value is in quotes
+            # of the same kind and looks like a credential, and then ends the search.
+            if escaped:
+                start = end + 3
+                close = word.find('\\"', start) if word.startswith('\\"', end + 1) else -1
+            else:
+                start = end + 2
+                close = _closing_quote(word, end + 1) if word[end + 1:start] in ("\"", "'") else -1
+            if close < 0 or not _credential(key, word[start:close]):
+                continue
+            if scheme and run.start() > closed:
                 after_url = end + 1
                 break
-            continue
+            return _redact_shapes(word[:end + 1])[0] + REDACTED, True
         if readable_tail and word[end] == ":" and not _password_key(key):
             continue  # part of a value already found readable
         value = word[end + 1:]

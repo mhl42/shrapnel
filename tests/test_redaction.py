@@ -411,6 +411,7 @@ def test_hostile_input_does_not_stall_the_scrubber():
         "x://h,y://a:b@h " * 12000, "x://h," + "y://a:b@" * 25000,
         "x://a@" * 20000, "x://a:b@h," * 15000, "x://" + "a@" * 100000 + "/", "x://h/" + "y://" * 50000 + "@",
         '{"u":"https://h",' + '"token":"a",' * 15000, '"https://h"' + "token:'" * 30000, '"https://h"' + 'token="a\\"' * 20000, '"https://h",' + "token=" * 60000,
+        '\\"token\\":\\"a\\",' * 30000, 'token\\":\\"' * 40000, 'token\\":' * 60000, '\\"' * 150000,
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -749,6 +750,40 @@ def test_a_key_after_a_url_only_adds_to_what_is_hidden():
     assert scrub_text('x \'{"url":"https://h.example:8080","token":"abc@%s"}\'' % S) == 'x \'{"url":"https://<redacted>\''
     assert scrub_text('x \'{"a":"https://h1.example/x","b":"https://u:%s@h2.example","apiKey":"%s"}\'' % (S, S)) == \
         'x \'{"a":"https://h1.example/x","b":"https://<redacted>@h2.example","apiKey":<redacted>\''
+
+
+ESCAPED_QUOTES = [
+    ('curl -d "{\\"token\\":\\"%s\\"}" https://x.example' % S, 'curl -d "{\\"token\\":<redacted>" https://x.example'),
+    ('curl -d "{\\"user\\":\\"bob\\",\\"password\\":\\"hunter2\\"}" https://x.example', 'curl -d "{\\"user\\":\\"bob\\",\\"password\\":<redacted>" https://x.example'),
+    ('mcp-tool --config "{\\"url\\":\\"https://h.example\\",\\"apiKey\\":\\"%s\\"}"' % S, 'mcp-tool --config "{\\"url\\":\\"https://h.example\\",\\"apiKey\\":<redacted>"'),
+    ('mcp-tool --config "{\\"apiKey\\":\\"%s\\",\\"url\\":\\"https://h.example\\"}"' % S, 'mcp-tool --config "{\\"apiKey\\":<redacted>"'),
+]
+
+
+@pytest.mark.parametrize("text,shown", ESCAPED_QUOTES)
+def test_a_key_between_escaped_quotes_hides_its_value(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", shown]
+    assert args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("pair", [
+    '"tokens":5', '"apiKeyName":"primary"', '"maxTokens":4096', '"password":""', '"password":null', '"apiKey":"${API_KEY}"', '"apiKey":"<your-api-key>"',
+    '"passwordFile":"/run/secrets/pw"', '"tokenUrl":"https://login.example.com/oauth/token"', '"credentials":"include"', '"auth":"oauth2-client-credentials"',
+    '"password":"changeme"', '"sessionToken":"abc123"', '"primaryKey":"customer_account_id"', '"token_type":"Bearer"', '"secretName":"prod/db"',
+])
+def test_what_stands_between_escaped_quotes_and_is_no_credential_stays_as_written(pair):
+    text = 'curl -d "{' + pair.replace('"', '\\"') + '}" https://x.example'
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+def test_a_token_shape_in_front_of_a_key_between_escaped_quotes_is_hidden_too():
+    shaped = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    text = 'curl -d "{\\"id\\":\\"%s\\",\\"token\\":\\"%s\\"}"' % (shaped, S)
+    assert scrub_text(text) == 'curl -d "{\\"id\\":\\"<redacted>\\",\\"token\\":<redacted>"'
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():
