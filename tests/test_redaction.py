@@ -418,6 +418,8 @@ def test_hostile_input_does_not_stall_the_scrubber():
         "x_pass=word" * 20000, "DB_PASS=a " * 20000, "'DB_PASS=a b' " * 7000,
         '\\"token\\": \\"a\\", ' * 20000, '\\"Authorization\\":\\"Bearer ' * 10000,
         "x " + '"token": "a", ' * 15000, "x '" + '"token": "a", ' * 15000 + "'", "x " + '"token": "' * 25000,
+        '"Authorization" = ' * 12000, "X_PWD = a1b2c3 " * 15000,
+        "TOKEN = a " * 20000, "TOKEN = 'Bearer a' " * 15000, "a" * 200000 + " = x",
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -1012,6 +1014,59 @@ def test_a_key_between_escaped_quotes_with_its_value_after_a_space_hides_the_val
 def test_a_key_between_escaped_quotes_with_a_value_after_a_space_that_is_no_credential_stays_as_written(text):
     assert scrub_text(text) == text
     assert not text_has_credential(text)
+
+
+@pytest.mark.parametrize("text,shown", [
+    (f"$env:API_KEY = '{S}'; node server.js", "$env:API_KEY = <redacted> node server.js"),
+    (f'$token = "{S}"; node x.js', "$token = <redacted> node x.js"),
+    (f"irm https://x.example -Headers @{{ Authorization = 'Bearer {S}' }}", "irm https://x.example -Headers @{ Authorization = 'Bearer <redacted> }"),
+    (f"echo 'password = {S}' > app.ini", "echo 'password = <redacted>' > app.ini"),
+    (f"echo 'api_key = {S}' >> .env", "echo 'api_key = <redacted>' >> .env"),
+    # A name in quotes, as in a PowerShell table, and a name that ends in PASS or PWD.
+    (f'$h = @{{ "Authorization" = "Bearer {S}" }}; irm https://x.example -Headers $h',
+     '$h = @{ "Authorization" = "Bearer <redacted> }; irm https://x.example -Headers $h'),
+    (f"$h = @{{ 'X-Api-Key' = '{S}' }}", "$h = @{ 'X-Api-Key' = <redacted> }"),
+    (f"$env:MYSQL_PWD = '{S}'; mysqldump app", "$env:MYSQL_PWD = <redacted> mysqldump app"),
+])
+def test_a_random_value_after_a_secret_named_key_and_an_equals_sign_with_spaces_is_hidden(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert "LEAK" not in " ".join(scrub_args(["pwsh", "-Command", text]))
+    assert args_have_credential("pwsh", ["-Command", text])
+
+
+def test_a_command_after_a_hidden_value_with_spaces_round_the_equals_sign_is_still_followed():
+    assert scrub_text(f"$env:API_KEY = '{S}'; curl -u admin:{S} https://x.example") == "$env:API_KEY = <redacted> curl -u admin:<redacted> https://x.example"
+
+
+@pytest.mark.parametrize("text", [
+    '[ "$API_KEY" = "" ]', '[ "$1" = "--token" ]', 'test "$AUTH" = "none"', "if [ $TOKEN = x ]; then echo y; fi", "$env:API_KEY = $null",
+    "$env:API_KEY = ''", "$token = Get-Secret api", "$env:TOKEN_FILE = 'C:\\secrets\\token.txt'", "$headers = @{ Accept = 'application/json' }",
+    "@{ Authorization = $auth }", "@{ Authorization = \"Bearer $token\" }", "echo 'token = 5'", "echo 'password = required' > policy.ini",
+    "echo 'auth = none' >> app.ini", "echo 'tokens = 4096'", "git config credential.helper = store", "x = 1", "let token = await getToken()",
+    "echo 'the token = the one from the dashboard'", "echo 'api_key = ${API_KEY}'", "echo 'password = <your-password>'", "$env:PWD = 'C:\\srv\\app'",
+    "echo 'secret = changeme'", "psql -c \"select * from t where token = 'x'\"", "$env:GITHUB_TOKEN = $env:GH_TOKEN", "echo 'apiKeyName = primary'",
+    "echo 'password = hunter2' > app.ini", '[ "$DB_PASS" = "" ]', "$env:BUILD_PWD = 'C:\\w\\3f2a1b9'", "$env:LAST_PASS = 1734789600",
+    "@{ 'Accept' = 'application/json' }", '@{ "Authorization" = "Bearer $token" }', "$env:DB_PASS = 'hunter2'",
+])
+def test_a_secret_named_key_and_an_equals_sign_with_spaces_and_no_random_value_stays_as_written(text):
+    # Only a random value is taken for a credential there: a readable one, a pointer, a
+    # placeholder and a path are left as they are, so a plain-word password is printed.
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+def test_an_empty_argument_after_a_secret_named_key_and_an_equals_sign_is_read_as_any_other():
+    args = ["pwsh", "-c", "$env:API_KEY", "=", ""]
+    assert scrub_args(args) == args
+    assert not args_have_credential(args[0], args[1:])
+
+
+def test_a_header_table_spread_over_an_argument_list_keeps_its_scheme_and_hides_the_value():
+    args = ["pwsh", "-c", "irm", "https://x.example", "-Headers", "@{", "Authorization", "=", f"Bearer {S}", "}"]
+    assert scrub_args(args) == args[:-2] + ["Bearer <redacted>", "}"]
+    assert args_have_credential(args[0], args[1:])
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():

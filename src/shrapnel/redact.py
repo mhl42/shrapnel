@@ -477,6 +477,7 @@ def scrub_url(url: str) -> str:
 # ---------------------------------------------------------------- question 1: where a credential belongs
 
 _KEY_RUN = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+")
+_KEY_LAST = re.compile(_KEY_RUN.pattern + "$")  # the key that ends a word: $env:API_KEY, $token
 _FLAG = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SCHEMES = {"BEARER", "BASIC", "TOKEN", "DIGEST", "NEGOTIATE"}
 # The word after one of these flags is not the credential: --password-stdin reads it from
@@ -630,6 +631,21 @@ def _flag_about_a_secret(word: str) -> bool:
     """Any flag with a secret in its name, --password-stdin and --with-token included."""
     flag = _dashes(word)
     return bool(_FLAG.match(flag)) and _names_a_secret(_words(flag))
+
+
+def _spaced_key(word: str) -> str:
+    """The key in a word followed by an "=" standing alone, or nothing.
+
+    The key ends the word ($env:API_KEY, password, $env:MYSQL_PWD), or is the whole word in
+    quotes, as in a PowerShell table (@{ "Authorization" = ... }). It names a secret or ends
+    in PASS or PWD. A quoted variable, as in `[ "$API_KEY" = "" ]`, is no key.
+    """
+    if len(word) > 2 and word[0] in "\"'" and word[-1] == word[0]:
+        key = word[1:-1] if _KEY_RUN.fullmatch(word, 1, len(word) - 1) else ""
+    else:
+        named = _KEY_LAST.search(word)
+        key = named.group(0) if named else ""
+    return key if key and (_secret_key(key) or _ends_in_pass(key)) else ""
 
 
 def _program(word: str) -> str:
@@ -949,6 +965,19 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 close = _closing_quote(word, 0)
                 value = word[1:close] if close > 0 else None
             after = "quoted-value" if value is not None and _credential(key, value) else "scheme" if after == "quoted" else None
+        if after == "spaced":
+            # $env:API_KEY = '...', @{ Authorization = 'Bearer ...' }: after a secret-named key and an
+            # "=" standing alone, the next word is its value when it looks random. A readable word,
+            # a pointer and a placeholder are left, as `[ $TOKEN = x ]` and `password = required` are.
+            close = _closing_quote(word, 0) if word.startswith(("\"", "'")) else -1
+            value = word[1:close] if close > 0 else word
+            scheme, space, rest = value.partition(" ")
+            kept = (word[:1] if close > 0 else "") + scheme + " " if space and scheme.upper() in _SCHEMES else ""
+            value = rest if kept else value
+            if _secret_key(key):
+                after = "spaced-value" if value and not _readable(value) and looks_like_inline_secret(key, value) else None
+            else:  # $env:MYSQL_PWD = '...': as for DB_PASS=...
+                after = "spaced-value" if _password_variable(key, value) else None
         if after == "scheme":
             # `--header Authorization: Bearer VALUE` as separate words, or with "Bearer VALUE" as one.
             scheme, space, value = word.partition(" ")
@@ -979,6 +1008,9 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
             break
         if after == "quoted-value":
             out.append(REDACTED)
+            found = True
+        elif after == "spaced-value":
+            out.append(kept + REDACTED)
             found = True
         elif after in ("next", "userpass"):
             if _may_show(word, shell):
@@ -1061,6 +1093,9 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                     inner, hit = _scrub_argument(word, depth + 1, shell)
                     out.append(inner)
                     found = found or hit
+            elif word == "=" and i and (named := _spaced_key(words[i - 1])):
+                out.append(word)  # $env:API_KEY = '...', password = ... in an ini line
+                state["after"], state["key"] = "spaced", named
             else:
                 state["value_at"] = None
                 scrubbed, hit = _scrub_word(word, state)
