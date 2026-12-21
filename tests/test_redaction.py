@@ -414,6 +414,8 @@ def test_hostile_input_does_not_stall_the_scrubber():
         '\\"token\\":\\"a\\",' * 30000, 'token\\":\\"' * 40000, 'token\\":' * 60000, '\\"' * 150000,
         "x://db" + ";sid=a1b2c3d4e5f6" * 15000, "x://db" + ";jsessionid=" * 20000,
         "x://db" + ";password=a" * 20000, "x://db" + ";password=" * 20000, "x://db" + ";token=b;key=c;x" * 10000, "x://db" + ";" * 200000,
+        "$env:X_PASS='a1b2c3d4' " * 15000, '"DB_PASS":"a1b2c3",' * 20000, "x_PASS=" * 40000, "PASS=" * 50000, "a" * 200000 + "_PWD=a1b2c3",
+        "x_pass=word" * 20000, "DB_PASS=a " * 20000, "'DB_PASS=a b' " * 7000,
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -839,6 +841,104 @@ def test_parameters_after_the_host_of_a_server_url():
     assert scrub_text("curl https://h.example;echo done") == "curl https://h.example;echo done"
     # A login in front of the host is hidden as before.
     assert scrub_text(f"x jdbc:sqlserver://sa:{S}@db;password={S}") == "x jdbc:sqlserver://<redacted>@db;password=<redacted>"
+
+
+@pytest.mark.parametrize("text,shown", [
+    (f"MYSQL_PWD={S} mysqldump app", "MYSQL_PWD=<redacted> mysqldump app"),
+    (f"DB_PASS={S} ./run.sh", "DB_PASS=<redacted> ./run.sh"),
+    (f"env SMTP_PASS='{S}' node mail.js", "env SMTP_PASS=<redacted> node mail.js"),
+    (f"ansible-playbook site.yml -e ansible_become_pass={S}", "ansible-playbook site.yml -e ansible_become_pass=<redacted>"),
+    (f"docker run -e dbPass={S} img", "docker run -e dbPass=<redacted> img"),
+    ("cd /srv && REDIS_PASS=123e4567-e89b-12d3-a456-426614174000 ./run.sh", "cd /srv && REDIS_PASS=<redacted> ./run.sh"),
+    ("DB_PASS=Kq7vR2xW ./run.sh", "DB_PASS=<redacted> ./run.sh"),  # eight letters and digits, two of them digits
+    ("MYSQL_PWD=Zq9xK7mP4w/T2vB8nR5cL mysqldump app", "MYSQL_PWD=<redacted> mysqldump app"),  # a slash, but no word in front of it
+    (f'tool "DB_PASS={S} and more"', 'tool "DB_PASS=<redacted>"'),
+    # The name need not start the word: after a separator, $env:, a flag and its "=", or in quotes before a colon.
+    (f"cd /srv&&DB_PASS={S} ./run.sh", "cd /srv&&DB_PASS=<redacted> ./run.sh"),
+    (f"$env:DB_PASS='{S}'; ./run.ps1", "$env:DB_PASS=<redacted> ./run.ps1"),
+    (f"docker run --env=DB_PASS={S} img", "docker run --env=DB_PASS=<redacted> img"),
+    (f"docker run -eDB_PASS={S} img", "docker run -eDB_PASS=<redacted> img"),
+    (f"set MYSQL_PWD={S}&& mysql app", "set MYSQL_PWD=<redacted> mysql app"),
+    (f"tool '{{\"DB_PASS\":\"{S}\"}}'", "tool '{\"DB_PASS\":<redacted>'"),
+])
+def test_a_random_value_under_a_name_that_ends_in_pass_or_pwd_is_hidden(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert "LEAK" not in " ".join(scrub_args(["sh", "-c", text]))
+    assert args_have_credential("sh", ["-c", text])
+
+
+def test_what_else_a_word_with_a_pass_or_pwd_value_holds_still_counts():
+    # A key later in the word still reports its credential, and still hides the word after it.
+    assert scrub_text(f"deploy TWO_PASS={S};maxTokens={S}") == "deploy TWO_PASS=<redacted>"
+    assert text_has_credential(f"deploy TWO_PASS={S};maxTokens={S}")
+    assert scrub_text(f"node x.js ORIG_PWD={S};TOKEN= {S} deploy") == "node x.js ORIG_PWD=<redacted> <redacted> deploy"
+    # Only the value up to the first space is read: here it is a word.
+    assert scrub_args(["sh", "-c", "TWO_PASS=bob ./run.sh --id 8f14e45fceea467fa9b62f3c1e1b7d11"]) == \
+        ["sh", "-c", "TWO_PASS=bob ./run.sh --id 8f14e45fceea467fa9b62f3c1e1b7d11"]
+
+
+def test_a_random_value_under_a_name_that_ends_in_pass_or_pwd_is_hidden_in_an_argument_list():
+    assert scrub_args(["env", f"DB_PASS={S}", "node", "x.js"]) == ["env", "DB_PASS=<redacted>", "node", "x.js"]
+    assert scrub_args(["docker", "run", "-e", f"MYSQL_PWD={S}", "img"]) == ["docker", "run", "-e", "MYSQL_PWD=<redacted>", "img"]
+    # As the whole string after sh -c, it is hidden to its end, as API_KEY=... is there.
+    assert scrub_args(["sh", "-c", f"DB_PASS={S} ./run.sh"]) == ["sh", "-c", "DB_PASS=<redacted>"]
+    assert scrub_args(["sh", "-c", f"API_KEY={S} ./run.sh"]) == ["sh", "-c", "API_KEY=<redacted>"]
+
+
+PASS_FOLDERS_AND_NUMBERS = [
+    # A folder under PWD, however random its parts: absolute, from home, relative, on a drive.
+    "ORIG_PWD=/app/releases/3f2a1b9 ./deploy.sh", "BUILD_PWD=/workspace/3f2a1b9/src make", "CI_PROJECT_PWD=/builds/acme/web-app/3f2a1b9c ./ci.sh",
+    "SRC_PWD=/nix/store/0c7jgw2b3yq4q3x5z6l9k8m7n6p5r4s3-hello-2.12 ./run.sh", "TMP_PWD=/private/var/folders/xz/2k3j4h5g6f7d8s9a0gn/T ./run.sh",
+    "DEPLOY_PWD=~/deploy/3f2a1b9c4d ./run.sh", "OUTPUT_PWD=C:\\build\\3f2a1b9 run.cmd", "OUTPUT_PWD=C:build3f2a1b9 run.cmd",
+    "BUILD_PWD=workspace/3f2a1b9/src make", "cd /srv&&BUILD_PWD=/workspace/3f2a1b9 make", "$env:BUILD_PWD='C:\\w\\3f2a1b9'",
+    # A number, a word with a digit or two, a version.
+    "LAST_PASS=1734789600 ./run.sh", "RENDER_PASS=GBuffer2 ./render.sh", "SHADER_PASS=pass_0x1F ./render.sh", "OCR_PASS=v2.1.0-rc3 ./ocr.sh",
+    "MIN_PASS=0.95 pytest", "HASH_PASS=sha256 ./hash.sh", "TEST_PASS=PASSED ./ci.sh",
+]
+
+
+@pytest.mark.parametrize("text", [
+    "PWD=/srv/app ./run.sh", "OLDPWD=/tmp ./run.sh", "make PASS=1", "BYPASS=true ./run.sh", "COMPASS_HOME=/x ./run.sh", "PASSENGER_ENV=prod ./run.sh",
+    "FIRST_PASS=1 ./encode.sh", "TWO_PASS=true ffmpeg -i in.mp4 out.mp4", "CI_PASS=false ./ci.sh", "NUM_PASS=3 make", "GIT_ASKPASS=/usr/bin/true git fetch",
+    "OLD_PWD=/srv/app ./run.sh", "TMP_PWD=/tmp/tmp.k8Zx9Qa2 ./run.sh", "SCRIPT_PWD=. ./run.sh", "BASE_PWD=relative/dir ./run.sh", "RENDER_PASS=depth ./render.sh",
+    "MYSQL_PWD=$MYSQL_PWD mysqldump app", "DB_PASS=${DB_PASS} ./run.sh", "DB_PASS= ./run.sh", "SAVED_PWD=$(pwd) ./run.sh", "echo $DB_PASS",
+] + PASS_FOLDERS_AND_NUMBERS)
+def test_a_name_that_ends_in_pass_or_pwd_with_a_count_a_word_a_folder_or_a_pointer_stays_as_written(text):
+    # Only a random value is taken for a password there: three letters and three digits or
+    # more, in no word or version. A readable one is left as it is, as after a name and a colon.
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+
+
+@pytest.mark.parametrize("text", PASS_FOLDERS_AND_NUMBERS)
+def test_a_folder_or_a_number_under_a_pass_or_pwd_name_stays_as_written_after_sh_c(text):
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", text]
+    assert not args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    "WORK_PWD=$HOME/builds/3f2a1b9c ./run.sh", "TMP_PWD=$TMPDIR/tmp.k8Zx9Qa2 ./run.sh", "ORIG_PWD=$PWD/sub/3f2a1b9c ./x.sh",
+    "BUILD_PWD=$(pwd)/out/3f2a1b9 make", "BUILD_PWD=`pwd`/out/3f2a1b9 make", "cd /srv && WORK_PWD=${HOME}/w/8f14e45f ./deploy.sh",
+    '$env:BUILD_PWD = "$env:TEMP\\3f2a1b9c"; ./build.ps1', "BUILD_PWD=%USERPROFILE%\\build\\3f2a1b9c run.cmd",
+    "OUT_PWD=Build/3f2a1b9c make", "OUT_PWD=out\\3f2a1b9c make",
+])
+def test_a_folder_that_starts_with_a_variable_or_is_relative_under_a_pwd_name_stays_as_written(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+    argv = ["env", *text.split()]
+    assert scrub_args(argv) == argv
+    assert not args_have_credential(argv[0], argv[1:])
+
+
+def test_a_folder_under_a_pwd_name_stays_as_written_in_an_argument_list():
+    for args in (["env", "BUILD_PWD=/workspace/3f2a1b9/src", "make"], ["docker", "run", "-e", "ORIG_PWD=/app/releases/3f2a1b9", "img"],
+                 ["env", "LAST_PASS=1734789600", "node", "x.js"]):
+        assert scrub_args(args) == args
+        assert not args_have_credential(args[0], args[1:])
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():

@@ -548,6 +548,72 @@ def _credential(key: str, value: str) -> bool:
 
 
 @lru_cache(maxsize=4096)
+def _ends_in_pass(key: str) -> bool:
+    """MYSQL_PWD, DB_PASS, smtp.pass: PWD or PASS after another word. PWD, PASS and OLDPWD are not."""
+    words = _words(key)
+    return len(words) > 1 and words[-1] in ("PWD", "PASS")
+
+
+_VALUE_START = re.compile(r"[^\s;&|=\"'`]{0,300}")  # an unquoted value, up to where a shell or a list would end it
+_DRIVE = re.compile(r"^[A-Za-z]:")
+_FOLDER_START = re.compile(r"^([A-Za-z][A-Za-z_.-]+)[\\/]")  # out/, Build\, node_modules/
+_PASS_END = re.compile(r"(?:PASS|PWD)(?=[\"']?[=:])", re.IGNORECASE)
+_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+
+def _password_variable(key: str, value: str) -> bool:
+    """DB_PASS=...: a password when its value looks random.
+
+    Random here means letters and digits mixed: three or more of each, as for an opaque path
+    segment, or a run of eight or more letters and digits with two digits or more in it, in a
+    value that reads as no word, number or version. FIRST_PASS=1, LAST_PASS=1734789600,
+    RENDER_PASS=depth, RENDER_PASS=GBuffer2, SHADER_PASS=pass_0x1F and OCR_PASS=v2.1.0-rc3 are
+    left as they are, and so is a file path. Under a name that ends in PWD a value that starts
+    with /, ~, ., a variable ($, %, a backtick) or a drive, or a relative path whose first part
+    is a word, is a folder: BUILD_PWD=/workspace/3f2a1b9/src, WORK_PWD=$HOME/w/3f2a1b9c,
+    OUT_PWD=Build/3f2a1b9c. A random value that holds a slash seldom starts with a word. Only
+    the value's start is read: what stands in quotes, or else up to a space, ";", "&", "|" or "=".
+    """
+    if not _ends_in_pass(key):
+        return False
+    value = value[:301]
+    if value[:1] in ("\"", "'"):
+        close = value.find(value[0], 1)
+        v = value[1:close] if close > 0 else value[1:]
+    else:
+        v = _VALUE_START.match(value).group(0)
+    if key.upper().endswith("PWD") and (v.startswith(("/", "~", ".", "$", "%", "`")) or _DRIVE.match(v) or _FOLDER_OR_HOST.match(v)
+                                        or ((first := _FOLDER_START.match(v)) and _readable(first.group(1)))):
+        return False
+    mixed = (sum(c.isdigit() for c in v) >= 3 and sum(c.isalpha() for c in v) >= 3) or any(
+        len(p) >= 8 and sum(c.isdigit() for c in p) >= 2 and sum(c.isalpha() for c in p) >= 3 for p in _PIECE.findall(v))
+    return mixed and not _readable(v) and not _FILE_PATH.match(v)
+
+
+def _password_variable_end(word: str) -> int:
+    """Where the value starts in DB_PASS=<random>, $env:DB_PASS='<random>' or "DB_PASS":"<random>".
+
+    The name is the run of name characters that ends at the "=", wherever it stands in the
+    word, or a name in quotes before a colon, as in JSON. 0 when the word holds none.
+    """
+    for m in _PASS_END.finditer(word):
+        end = m.end()
+        quote = word[end] if word[end] in "\"'" else ""
+        sep = end + len(quote)
+        if (word[sep] == ":") != bool(quote):
+            continue  # "=" after a bare name, ":" after a quoted one
+        start = end
+        while start and word[start - 1] in _KEY_CHARS:
+            start -= 1
+        if quote and (not start or word[start - 1] != quote):
+            continue
+        key = word[start:end]
+        if not _secret_key(key) and _password_variable(key, word[sep + 1:sep + 302]):
+            return sep + 1
+    return 0
+
+
+@lru_cache(maxsize=4096)
 def _secret_flag(word: str) -> bool:
     """A bare flag whose next argument is a credential: --token, --api-key, --passphrase, --key."""
     flag = _dashes(word)
@@ -969,6 +1035,12 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 state["value_at"] = None
                 scrubbed, hit = _scrub_word(word, state)
                 at = state["value_at"]
+                start = _password_variable_end(word) if "=" in word or ":" in word else 0
+                if start and scrubbed.startswith(word[:start]):
+                    # DB_PASS=<random>, also after a separator, $env: or a flag's "=", and
+                    # "DB_PASS":"<random>": hidden to the end of the word. What the reading above
+                    # found in the word, such as a key whose value is the next word, still counts.
+                    scrubbed, hit, at = word[:start] + REDACTED, True, None
                 span = _substitution(words, gaps, i, at, depth, state) if shell and at is not None else None
                 if span:  # TOKEN=$(cat file) ./run.sh
                     scrubbed, hit = word[:at] + span[1], span[2]
@@ -1042,12 +1114,15 @@ def _scrub_argument(text: str, depth: int, shell: bool) -> tuple[str, bool]:
     """One argument made of several words. `API_KEY=value with spaces` is hidden to its end."""
     key = _KEY_RUN.match(text)
     named = bool(key) and _secret_key(key.group(0))
+    password = (not named and bool(key) and text.startswith("=", key.end())  # DB_PASS=<random> and more words
+                and _password_variable_end(text[:key.end() + 302]) == key.end() + 1)
+    named = named or password
     flag = bool(key) and not named and key.group(0).startswith("-") and _secret_flag(key.group(0))  # --key=value with spaces
     if key and text.startswith("=", key.end()) and (named or flag):
         value = text[key.end() + 1:]
         if not value or _may_show(value, shell):
             return text, False
-        found = looks_like_inline_secret(key.group(0), _bare(value))
+        found = password or looks_like_inline_secret(key.group(0), _bare(value))
         if flag and not found and depth < 4:
             found = _scrub_level(value, depth + 1, shell)[1]  # --pass="Authorization: Bearer ..."
         return text[:key.end() + 1] + REDACTED, found
