@@ -786,7 +786,13 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
             # of the same kind and looks like a credential, and then ends the search.
             if escaped:
                 start = end + 3
-                close = word.find('\\"', start) if word.startswith('\\"', end + 1) else -1
+                opened = word.startswith('\\"', end + 1)
+                close = word.find('\\"', start) if opened else -1
+                if close < 0 and (end + 1 == len(word) or (opened and word[start:].upper() in _SCHEMES)):
+                    # {\"token\": \"...\"} and \"Bearer ...\": the value is in the next word, and
+                    # is read as after a name in quotes and a colon.
+                    state["after"], state["key"] = ("quoted" if end + 1 == len(word) else "escaped-scheme"), key
+                    break
             else:
                 start = end + 2
                 close = _closing_quote(word, end + 1) if word[end + 1:start] in ("\"", "'") else -1
@@ -801,8 +807,9 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         value = word[end + 1:]
         if not value:
             # "Authorization:" opening a header hides the rest of it. Later in a line only a scheme
-            # word after it, such as Bearer, says a credential follows. "--token=" hides the next word.
-            state["after"] = "next" if word[end] == "=" else ("rest" if state["first"] else "scheme")
+            # word after it, such as Bearer, says a credential follows, and after a name in quotes a
+            # quoted value that looks like a credential, as in JSON. "--token=" hides the next word.
+            state["after"] = "next" if word[end] == "=" else ("rest" if state["first"] else "quoted" if quoted else "scheme")
             state["key"] = key
             return word, False
         if _may_show(value, state["shell"]) or (_words(key) == ["PWD"] and _FILE_PATH.match(_bare(value))):  # PWD=/srv/app is a folder
@@ -922,6 +929,26 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
             _new_command(where)  # a new line is a new command
         if after == "rest" and _prose(key, words[i:]):
             after = None
+        if after in ("quoted", "escaped-scheme"):
+            # {"user": "bob", "password": "..."}: after a name in quotes and a colon, a value in
+            # quotes that looks like a credential is one. Anything else is read as after a bare name.
+            # Between escaped quotes the value ends at \", and after \"Bearer it starts the word.
+            value = None
+            if after == "escaped-scheme":
+                close = word.find('\\"')
+                value = word[:close] if close > 0 else None
+            elif word.startswith('\\"'):
+                close = word.find('\\"', 2)
+                value = word[2:close] if close >= 2 else None
+                if close < 0 and word[2:].upper() in _SCHEMES and i + 1 < len(words):
+                    out.append(word)  # {\"Authorization\": \"Bearer ...\"}: the token is in the next word
+                    state["after"], state["key"], state["first"] = "escaped-scheme", key, False
+                    i += 1
+                    continue
+            elif word.startswith(("\"", "'")):  # an argument can be empty
+                close = _closing_quote(word, 0)
+                value = word[1:close] if close > 0 else None
+            after = "quoted-value" if value is not None and _credential(key, value) else "scheme" if after == "quoted" else None
         if after == "scheme":
             # `--header Authorization: Bearer VALUE` as separate words, or with "Bearer VALUE" as one.
             scheme, space, value = word.partition(" ")
@@ -950,7 +977,10 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 found = found or (not is_reference(value) and not _PLACEHOLDER.match(value) and len(value) >= 8)
             out += [None] * (len(rest) - 1)
             break
-        if after in ("next", "userpass"):
+        if after == "quoted-value":
+            out.append(REDACTED)
+            found = True
+        elif after in ("next", "userpass"):
             if _may_show(word, shell):
                 out.append(word)
             elif shell and after == "next" and word in _OPERATORS:

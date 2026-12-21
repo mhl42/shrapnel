@@ -416,6 +416,8 @@ def test_hostile_input_does_not_stall_the_scrubber():
         "x://db" + ";password=a" * 20000, "x://db" + ";password=" * 20000, "x://db" + ";token=b;key=c;x" * 10000, "x://db" + ";" * 200000,
         "$env:X_PASS='a1b2c3d4' " * 15000, '"DB_PASS":"a1b2c3",' * 20000, "x_PASS=" * 40000, "PASS=" * 50000, "a" * 200000 + "_PWD=a1b2c3",
         "x_pass=word" * 20000, "DB_PASS=a " * 20000, "'DB_PASS=a b' " * 7000,
+        '\\"token\\": \\"a\\", ' * 20000, '\\"Authorization\\":\\"Bearer ' * 10000,
+        "x " + '"token": "a", ' * 15000, "x '" + '"token": "a", ' * 15000 + "'", "x " + '"token": "' * 25000,
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -939,6 +941,77 @@ def test_a_folder_under_a_pwd_name_stays_as_written_in_an_argument_list():
                  ["env", "LAST_PASS=1734789600", "node", "x.js"]):
         assert scrub_args(args) == args
         assert not args_have_credential(args[0], args[1:])
+
+
+@pytest.mark.parametrize("blob,shown", [
+    ('{"user": "bob", "password": "%s"}' % S, '{"user": "bob", "password": <redacted>'),
+    ('{"user": "bob", "password": "hunter2", "db": "app"}', '{"user": "bob", "password": <redacted> "db": "app"}'),
+    ('{"url": "https://x.example", "apiKey": "%s"}' % S, '{"url": "https://x.example", "apiKey": <redacted>'),
+    ("{'user': 'bob', 'token': '%s'}" % S, "{'user': 'bob', 'token': <redacted>"),
+    ('{"x": 1, "headers": {"Authorization": "Bearer %s"}}' % S, '{"x": 1, "headers": {"Authorization": <redacted>'),
+])
+def test_a_quoted_key_with_its_value_after_a_space_hides_the_value(blob, shown):
+    quote = '"' if "'" in blob else "'"
+    text = f"curl -d {quote}{blob}{quote} https://x.example"
+    assert scrub_text(text) == f"curl -d {quote}{shown}{quote} https://x.example"
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash(curl -d {quote}{shown}{quote} https://x.example)"
+    assert scrub_args(["node", "server.js", "--config", blob]) == ["node", "server.js", "--config", shown]
+    assert args_have_credential("node", ["server.js", "--config", blob])
+
+
+@pytest.mark.parametrize("text", [
+    "grep -r \"password\": src", "grep password: file", "echo \"token\": \"refresh\"", "jq '.a, \"token\": \"x\"' f",
+    "curl -d '{\"user\": \"bob\", \"tokens\": 5}' https://x.example", "curl -d '{\"a\": 1, \"apiKeyName\": \"primary\"}' https://x.example",
+    "curl -d '{\"user\": \"bob\", \"password\": \"\"}' https://x.example", "curl -d '{\"user\": \"bob\", \"password\": null}' https://x.example",
+    "curl -d '{\"user\": \"bob\", \"token\": \"${TOKEN}\"}' https://x.example", "curl -d '{\"user\": \"bob\", \"auth\": \"none\"}' https://x.example",
+    "curl -d '{\"user\": \"bob\", \"passwordFile\": \"/run/secrets/pw\"}' https://x.example", "curl -d '{\"x\": 1, \"credentials\": \"include\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"maxTokens\": 4096, \"model\": \"m\"}' https://x.example", "curl -d '{\"x\": 1, \"apiKey\": \"<your-api-key>\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"token_type\": \"Bearer\"}' https://x.example", "curl -d '{\"x\": 1, \"password\": \"changeme\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"primaryKey\": \"customer_account_id\"}' https://x.example", "curl -d '{\"x\": 1, \"secretName\": \"prod/db\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"sessionToken\": \"abc123\"}' https://x.example", "echo 'x, \"auth\": \"oauth2-client-credentials\"'",
+])
+def test_a_quoted_key_with_a_value_that_is_no_credential_stays_as_written(text):
+    # As after a name and a colon in one word: a word, a number, a pointer, a placeholder and a
+    # path are left as they were.
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+def test_an_empty_argument_after_a_quoted_key_is_read_as_any_other():
+    args = ["node", "x.js", "a", '"password":', ""]
+    assert scrub_args(args) == args
+    assert not args_have_credential(args[0], args[1:])
+
+
+@pytest.mark.parametrize("text,shown", [
+    ('curl -d "{\\"token\\": \\"%s\\"}" https://x.example' % S, 'curl -d "{\\"token\\": <redacted>" https://x.example'),
+    ('curl -d "{\\"user\\": \\"bob\\", \\"password\\": \\"%s\\"}" https://x.example' % S,
+     'curl -d "{\\"user\\": \\"bob\\", \\"password\\": <redacted>" https://x.example'),
+    # Between escaped quotes "Bearer <token>" is split at its space too.
+    ('curl -d "{\\"headers\\":{\\"Authorization\\":\\"Bearer %s\\"}}" https://x.example' % S,
+     'curl -d "{\\"headers\\":{\\"Authorization\\":\\"Bearer <redacted>" https://x.example'),
+    ('curl -d "{\\"Authorization\\": \\"Bearer %s\\"}" https://x.example' % S, 'curl -d "{\\"Authorization\\": \\"Bearer <redacted>" https://x.example'),
+    ('tool --config "{\\"url\\":\\"https://h.example\\",\\"headers\\":{\\"Authorization\\":\\"Bearer %s\\"}}"' % S,
+     'tool --config "{\\"url\\":\\"https://h.example\\",\\"headers\\":{\\"Authorization\\":\\"Bearer <redacted>"'),
+])
+def test_a_key_between_escaped_quotes_with_its_value_after_a_space_hides_the_value(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", shown]
+    assert args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    'curl -d "{\\"tokens\\": 5}" https://x.example', 'curl -d "{\\"token\\": \\"${TOKEN}\\"}" https://x.example',
+    'curl -d "{\\"password\\": \\"\\"}" https://x.example', 'curl -d "{\\"apiKeyName\\": \\"primary\\"}" https://x.example',
+    'curl -d "{\\"Authorization\\":\\"Bearer ${GITHUB_TOKEN}\\"}" https://x.example', 'curl -d "{\\"auth\\": \\"Bearer\\"}" https://x.example',
+    'curl -d "{\\"Authorization\\": \\"Bearer $TOKEN\\"}" https://x.example', 'curl -d "{\\"auth\\": \\"Bearer token\\"}" https://x.example',
+])
+def test_a_key_between_escaped_quotes_with_a_value_after_a_space_that_is_no_credential_stays_as_written(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():
