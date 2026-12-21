@@ -337,6 +337,7 @@ _PARAM_SUFFIX = re.compile(r"(token|secret|password|passwd|auth|signature|jwt)$"
                            r"|(?:api|access|secret|private|auth|session|client|app|master|signing|license)key$")
 _OPAQUE_SEGMENT = re.compile(r"^[A-Za-z0-9_.~=:%+-]{20,}$")
 _SCHEME = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://")  # the look-behind keeps the search linear
+_LOGIN = re.compile(_SCHEME.pattern + r"([^/?#]+)@")  # a URL up to the end of its userinfo
 _LOGIN_SCHEMES = ("ssh", "git+ssh", "ssh+git", "sftp", "scp", "rsync", "git")
 
 
@@ -628,6 +629,15 @@ def _split(text: str) -> list[str]:
     return parts
 
 
+def _later_login(login: re.Match) -> tuple[str, str, str]:
+    """The userinfo of a URL found by _LOGIN, split at its colon. Empty for ssh://git@host, which logs in by name."""
+    userinfo = login.group(1)
+    name, colon, password = userinfo.partition(":")
+    if not colon and (name == "git" or login.group(0)[:login.start(1) - login.start() - 3].lower() in _LOGIN_SCHEMES):
+        return "", "", ""
+    return userinfo, colon, password
+
+
 def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
     """One word that is not in a credential's place by position: look inside it."""
     if len(word) < 14 and "=" not in word and ":" not in word:
@@ -677,7 +687,22 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         return word[:end + 1] + REDACTED, looks_like_inline_secret(key, _bare(value))
     if scheme:
         url, found = _scrub_url(word[scheme.start():], text=True)
-        return word[:scheme.start()] + url, found
+        # https://name:password@h1,https://name:password@h2: that was the reading of one URL. A login
+        # on a later URL in the word is hidden as the first one is, and its password is reported,
+        # also where the reading above hid it as part of the first URL. A pointer stays as written.
+        shown, last = [], 0
+        for login in _LOGIN.finditer(url, 1):
+            userinfo, colon, password = _later_login(login)
+            if userinfo and not _may_show(password if colon else userinfo, state["shell"]):
+                shown += [url[last:login.start(1)], REDACTED]
+                last = login.end(1)
+        if not found:
+            for login in _LOGIN.finditer(word, scheme.end()):
+                userinfo, colon, password = _later_login(login)
+                if (colon and password or len(userinfo) >= 16) and not is_reference(password if colon else userinfo):
+                    found = True
+                    break
+        return word[:scheme.start()] + "".join(shown) + url[last:], found
     out, hits = _redact_shapes(word)
     return out, bool(hits)
 

@@ -407,6 +407,8 @@ def test_hostile_input_does_not_stall_the_scrubber():
         "echo x | --password-stdin " * 20000, "a=b;" * 100000, "login password x " * 30000,
         "a&& curl -u b:c " * 10000, "/srv&& " * 30000, "a&&A=1 " * 25000 + "curl",
         "a;curl -u b:c " * 10000, "a;curl " * 20000, "a&&sudo;mysql|" * 20000,
+        "x://h,y://a:b@h " * 12000, "x://h," + "y://a:b@" * 25000,
+        "x://a@" * 20000, "x://a:b@h," * 15000, "x://" + "a@" * 100000 + "/", "x://h/" + "y://" * 50000 + "@",
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -647,6 +649,52 @@ def test_a_session_id_in_a_url_path_is_hidden_and_reported():
     assert scrub_args(["srv", f"https://x.example/a;jsessionid={S}"]) == ["srv", "https://x.example/a;jsessionid=<redacted>"]
     assert scrub_url("https://x.example/a;v=2;lang=en") == "https://x.example/a;v=2;lang=en"
     assert not url_has_credential("https://x.example/a;v=2;lang=en")
+
+
+LATER_LOGINS = [
+    (f"es-tool --hosts https://elastic:{S}@es1:9200,https://elastic:{S}@es2:9200 health",
+     "es-tool --hosts https://<redacted>@es1:9200,https://<redacted>@es2:9200 health"),
+    (f"celery -b 'redis://:{S}@r1:6379/0;redis://:{S}@r2:6379/0' worker", "celery -b 'redis://<redacted>@r1:6379/0;redis://<redacted>@r2:6379/0' worker"),
+    (f"ETCD=https://root:{S}@etcd1:2379,https://root:{S}@etcd2:2379 ./run", "ETCD=https://<redacted>@etcd1:2379,https://<redacted>@etcd2:2379 ./run"),
+    (f"tool https://h1.example/x,https://u:{S}@h2.example/y,https://u:{S}@h3.example",
+     "tool https://h1.example/x,https://<redacted>@h2.example/y,https://<redacted>@h3.example"),
+    (f"tool https://a.example/web/2024/https://u:{S}@b.example/x", "tool https://a.example/web/2024/https://<redacted>@b.example/x"),
+    (f"tool https://a.example/x,https://{S}@b.example/y", "tool https://a.example/x,https://<redacted>@b.example/y"),
+    # Read as one URL, the first one's host runs to the last "@", and all of that was hidden already.
+    (f"es-tool --hosts https://es1:9200,https://elastic:{S}@es2:9200 health", "es-tool --hosts https://<redacted>@es2:9200 health"),
+]
+
+
+@pytest.mark.parametrize("text,shown", LATER_LOGINS)
+def test_a_login_on_a_later_url_in_the_same_word_is_hidden(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert "LEAK" not in command_line("sh", ["-c", text])
+    assert "LEAK" not in " ".join(scrub_args(text.split()))
+    assert args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    "es-tool --hosts https://es1:9200,https://es2:9200 health", "celery -b 'redis://r1:6379/0;redis://r2:6379/0' worker",
+    "tool --remotes ssh://git@github.com/a/b.git,ssh://git@gitlab.com/c/d.git", "tool rsync://backup@h1/data,rsync://backup@h2/data",
+    "tool --mirror https://example.com/web/2024/https://other.example/x", "tool https://example.com/redirect/https://other.example/users/bob@example.com",
+    "tool s3://bucket/key,s3://bucket2/key@v2", "tool https://a.example/x,mailto:bob@example.com", "curl https://example.com/a,b/c",
+    "tool https://registry.example/@acme/pkg,https://registry.example/@acme/pkg2",
+])
+def test_later_urls_without_a_secret_login_are_left_as_written(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_args(text.split()) == text.split()
+
+
+def test_a_pointer_in_a_later_login_stays_as_written():
+    # The first login is hidden whatever it is, as before. Only a literal one is hidden further on.
+    assert scrub_text("tool https://${USER}:${PASS}@h1,https://${USER}:${PASS}@h2") == "tool https://<redacted>@h1,https://${USER}:${PASS}@h2"
+    assert scrub_text("tool https://$USER:$PASS@h1,https://$USER:$PASS@h2") == "tool https://<redacted>@h1,https://$USER:$PASS@h2"
+    assert not text_has_credential("tool https://${USER}:${PASS}@h1,https://${USER}:${PASS}@h2")
+    # Nothing expands $NAME in an argument list, so there it is hidden.
+    assert scrub_args(["tool", "https://a.example/x,https://u:$PASS@h2"]) == ["tool", "https://a.example/x,https://<redacted>@h2"]
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():
