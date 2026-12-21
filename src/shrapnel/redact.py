@@ -338,11 +338,20 @@ _PARAM_SUFFIX = re.compile(r"(token|secret|password|passwd|auth|signature|jwt)$"
 _OPAQUE_SEGMENT = re.compile(r"^[A-Za-z0-9_.~=:%+-]{20,}$")
 _SCHEME = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://")  # the look-behind keeps the search linear
 _LOGIN = re.compile(_SCHEME.pattern + r"([^/?#]+)@")  # a URL up to the end of its userinfo
+_SESSION_PARAMS = frozenset({"JSESSIONID", "PHPSESSID", "SESSIONID", "SESSID", "SID", "SIG", "SIGNATURE", "JWT", "PWD"})
 _LOGIN_SCHEMES = ("ssh", "git+ssh", "ssh+git", "sftp", "scp", "rsync", "git")
 
 
+@lru_cache(maxsize=4096)
 def _secret_param(name: str) -> bool:
     return bool(_SECRET_PARAMS & set(_words(name)) or _PARAM_SUFFIX.search(name.lower()))
+
+
+@lru_cache(maxsize=4096)
+def _session_param(name: str) -> bool:
+    """A parameter whose name alone says it is a session id, a signature or a password: ;sid=, ;pwd=."""
+    words = _words(name)
+    return len(words) == 1 and words[0] in _SESSION_PARAMS
 
 
 def _params_have_credential(params: str) -> bool:
@@ -415,6 +424,22 @@ def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
         if ":" in authority and "@" in before_query:
             host = REDACTED + "@"
             tail = tail[tail.rindex("@", 0, len(before_query)) + 1:]
+    # jdbc:sqlserver://db:1433;user=sa;password=...: parameters after the host, where a path would
+    # start. From a secret one whose value looks like a credential on, the rest of the URL is
+    # hidden, since a password may hold ";" or "/". So is a session id or a signature that
+    # looks random (;jsessionid=, ;sid=, ;sig=), and a password named ;pwd=, unless it is a
+    # pointer or a placeholder. A readable one, such as ;SID=ORCL for a database, stays.
+    name, semi, params = host.partition(";")
+    kept = []
+    for pair in params.split(";") if semi else ():
+        key, eq, value = pair.partition("=")
+        if eq and _secret_param(key) and (_credential(key, value) or (
+                _session_param(key) and (_password_key(key) or not _readable(value)) and _params_have_credential(pair))):
+            kept.append(key + "=" + REDACTED)
+            found, tail = True, ""
+            break
+        kept.append(pair)
+    host = name + semi + ";".join(kept)
     tail, _, fragment = tail.partition("#")
     path, _, query = tail.partition("?")
     web = scheme.startswith(("http", "ws")) or not sep

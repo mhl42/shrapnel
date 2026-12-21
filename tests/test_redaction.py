@@ -412,6 +412,8 @@ def test_hostile_input_does_not_stall_the_scrubber():
         "x://a@" * 20000, "x://a:b@h," * 15000, "x://" + "a@" * 100000 + "/", "x://h/" + "y://" * 50000 + "@",
         '{"u":"https://h",' + '"token":"a",' * 15000, '"https://h"' + "token:'" * 30000, '"https://h"' + 'token="a\\"' * 20000, '"https://h",' + "token=" * 60000,
         '\\"token\\":\\"a\\",' * 30000, 'token\\":\\"' * 40000, 'token\\":' * 60000, '\\"' * 150000,
+        "x://db" + ";sid=a1b2c3d4e5f6" * 15000, "x://db" + ";jsessionid=" * 20000,
+        "x://db" + ";password=a" * 20000, "x://db" + ";password=" * 20000, "x://db" + ";token=b;key=c;x" * 10000, "x://db" + ";" * 200000,
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -784,6 +786,59 @@ def test_a_token_shape_in_front_of_a_key_between_escaped_quotes_is_hidden_too():
     shaped = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     text = 'curl -d "{\\"id\\":\\"%s\\",\\"token\\":\\"%s\\"}"' % (shaped, S)
     assert scrub_text(text) == 'curl -d "{\\"id\\":\\"<redacted>\\",\\"token\\":<redacted>"'
+
+
+JDBC = "jdbc:sqlserver://db:1433;databaseName=app"
+
+
+@pytest.mark.parametrize("params,shown", [
+    (f";user=sa;password={S}", ";user=sa;password=<redacted>"),
+    (f";user=sa;password={S};encrypt=true", ";user=sa;password=<redacted>"),  # to the end: a password may hold a semicolon
+    (";user=sa;password=hunter2", ";user=sa;password=<redacted>"),
+    (f";accessToken={S}", ";accessToken=<redacted>"),
+    (f";user=sa;password=Ab3/{S}", ";user=sa;password=<redacted>"),  # a slash ends the host, not the password
+    (f";user=sa;password={S}?x#y", ";user=sa;password=<redacted>"),
+    # A session id or a signature that looks random, and a password named on its own.
+    (";jsessionid=8F14E45FCEEA467FA9B62F3C1E1B7D11", ";jsessionid=<redacted>"),
+    (f";sid={S}", ";sid=<redacted>"),
+    (";user=sa;pwd=hunter2", ";user=sa;pwd=<redacted>"),
+])
+def test_a_credential_in_the_parameters_after_a_urls_host_is_hidden(params, shown):
+    text = f'java -jar app.jar "--url={JDBC}{params}"'
+    assert scrub_text(text) == f'java -jar app.jar "--url={JDBC}{shown}"'
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f'Bash(java -jar app.jar "--url={JDBC}{shown}")'
+    assert scrub_args(["java", "-jar", "srv.jar", f"--url={JDBC}{params}"]) == ["java", "-jar", "srv.jar", f"--url={JDBC}{shown}"]
+    assert args_have_credential("java", ["-jar", "srv.jar", f"--url={JDBC}{params}"])
+    assert looks_like_inline_secret("JDBC_URL", JDBC + params)
+
+
+@pytest.mark.parametrize("params", [
+    "", ";encrypt=true;trustServerCertificate=false", ";authentication=ActiveDirectoryIntegrated", ";authentication=ActiveDirectoryServicePrincipal",
+    ";keyStoreAuthentication=JavaKeyStorePassword;keyStoreLocation=/etc/keys/store.jks", ";loginTimeout=30;sessionTimeout=30", ";user=sa;password=${DB_PASSWORD}",
+    ";user=sa;password=", ";applicationName=token-service", ";accessToken=${TOKEN}", ";privateKey=/etc/keys/x.pem", ";user=sa;password=changeme", ";key=primary",
+    ";secretKeyRef=db-credentials", ";passwordless=true", ";tokenCacheSize=100",
+    ";SID=ORCL", ";sig=v2", ";sessionId=8f14e45f-ceea-467f-a9b6-2f3c1e1b7d11", ";pwd=${DB_PWD}", ";pwd=",
+])
+def test_parameters_after_a_urls_host_that_hold_no_credential_stay_as_written(params):
+    text = f"java -jar app.jar --url={JDBC}{params}"
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_args(text.split()) == text.split()
+    assert not looks_like_inline_secret("JDBC_URL", JDBC + params)
+
+
+def test_parameters_after_the_host_of_a_server_url():
+    assert scrub_url(f"https://mcp.example.com;password={S}/mcp") == "https://mcp.example.com;password=<redacted>"
+    assert scrub_url(f"https://mcp.example.com;password=Ab3/{S}/mcp") == "https://mcp.example.com;password=<redacted>"
+    assert url_has_credential(f"https://mcp.example.com;password={S}/mcp")
+    assert scrub_url(f"https://mcp.example.com;jsessionid={S}/mcp") == "https://mcp.example.com;jsessionid=<redacted>"
+    assert url_has_credential(f"https://mcp.example.com;jsessionid={S}/mcp")
+    assert scrub_url("https://mcp.example.com;v=2;lang=en/mcp") == "https://mcp.example.com;v=2;lang=en/mcp"
+    assert not url_has_credential("https://mcp.example.com;v=2;lang=en/mcp")
+    assert scrub_text("curl https://h.example;echo done") == "curl https://h.example;echo done"
+    # A login in front of the host is hidden as before.
+    assert scrub_text(f"x jdbc:sqlserver://sa:{S}@db;password={S}") == "x jdbc:sqlserver://<redacted>@db;password=<redacted>"
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():
