@@ -405,6 +405,8 @@ def test_hostile_input_does_not_stall_the_scrubber():
         '"' + '\\"' * 100000, "'" * 100001, "\"'" * 100000, '"a ' * 60000, "Authorization: " + "x " * 100000,
         "--token " * 50000, "a=b;" * 50000, '"' * 5 + "(" * 100000, "echo " + "x " * 50000 + "| docker login --password-stdin",
         "echo x | --password-stdin " * 20000, "a=b;" * 100000, "login password x " * 30000,
+        "a&& curl -u b:c " * 10000, "/srv&& " * 30000, "a&&A=1 " * 25000 + "curl",
+        "a;curl -u b:c " * 10000, "a;curl " * 20000, "a&&sudo;mysql|" * 20000,
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -569,6 +571,64 @@ def test_program_rules_stay_tied_to_the_command_position(text):
     assert not text_has_credential(text)
 
 
+GLUED_CASES = [
+    (f"cd /srv&&curl -u admin:{S} https://x.example/api", "cd /srv&&curl -u admin:<redacted> https://x.example/api"),
+    (f"true;mysql -uroot -p{S} app", "true;mysql -uroot -p<redacted> app"),
+    (f"cat body.json|curl -u admin:{S} -d @- https://x.example", "cat body.json|curl -u admin:<redacted> -d @- https://x.example"),
+    (f"false||curl --user admin:{S} https://x.example", "false||curl --user admin:<redacted> https://x.example"),
+    (f"cd /srv &&/usr/bin/curl -uadmin:{S} https://x.example", "cd /srv &&/usr/bin/curl -uadmin:<redacted> https://x.example"),
+    (f"cd /srv&&sudo mysql -p{S}", "cd /srv&&sudo mysql -p<redacted>"),
+    (f"cd /srv;docker exec db mysqldump -p{S} app", "cd /srv;docker exec db mysqldump -p<redacted> app"),
+    (f"for h in a b;do curl -u admin:{S} https://$h.example; done", "for h in a b;do curl -u admin:<redacted> https://$h.example; done"),
+    (f"true;sshpass -p {S} ssh host", "true;sshpass -p <redacted> ssh host"),
+    (f"true;curl -u admin:{S} https://x.example;mysql -p{S} db", "true;curl -u admin:<redacted> https://x.example;mysql -p<redacted> db"),
+    # The separator ends its word, or NAME=value stands between it and the program.
+    (f"cd /srv&& curl -u admin:{S} https://x.example", "cd /srv&& curl -u admin:<redacted> https://x.example"),
+    (f"cat body.json| curl -u admin:{S} https://x.example", "cat body.json| curl -u admin:<redacted> https://x.example"),
+    (f"false|| curl --user admin:{S} https://x.example", "false|| curl --user admin:<redacted> https://x.example"),
+    (f"true&& mysql -uroot -p{S} app", "true&& mysql -uroot -p<redacted> app"),
+    (f"cd /srv&&HTTPS_PROXY=http://p:3128 curl -u admin:{S} https://x.example",
+     "cd /srv&&HTTPS_PROXY=http://p:3128 curl -u admin:<redacted> https://x.example"),
+    (f"cd /srv&& LANG=C TZ=UTC mysql -p{S}", "cd /srv&& LANG=C TZ=UTC mysql -p<redacted>"),
+    # The first reading hides this JWT from its second part on, the second reading all of it.
+    ("true;mysql -uroot -pey" + "JhbGciOiJIUzI1NiJ9.ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlTEVBSw app", "true;mysql -uroot -p<redacted> app"),
+]
+
+
+@pytest.mark.parametrize("text,shown", GLUED_CASES)
+def test_program_rules_apply_after_a_separator_with_no_space(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_rule(f"Bash({text}:*)") == f"Bash({shown}:*)"
+    assert scrub_args(["bash", "-c", text]) == ["bash", "-c", shown]
+    assert args_have_credential("bash", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    "make clean&&make", "a&&b||c;d|e", "find . -name '*;*' -print", "echo 'done;curl' -u name:x", 'echo "a&&mysql" -pfoo', "echo a\\;curl -u name:x",
+    "cd /srv&&xcurl -u name:x", "true;mysqlx -pfoo", "ls|sort -u name:x", "true;sudo -u www ls", "cd /srv&&curl -sS https://x.example/menu",
+    "true;mysql -uroot --protocol=tcp -e 'select 1'", "true;sshpass -p $(cat pwfile) ssh host",
+    "cd /srv&& ls -la", "make clean&& make", "ls| sort -u name:x", "false|| curl -sS https://x.example/menu", "echo 'a|' curl -u name:x",
+    "grep a\\| curl -u name:x", "cd /srv&&LANG=C ls -u name:x",
+])
+def test_a_separator_with_no_space_changes_nothing_else(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+
+
+def test_a_command_after_a_separator_with_no_space_only_adds_to_what_is_hidden():
+    # What the first reading hides stays hidden: the login after a URL that happens to end in
+    # ";sudo", and the word after a flag that mysql would read as -p and its password.
+    assert scrub_text(f"curl https://x.example/a;sudo -u admin:{S}") == "curl https://x.example/a;sudo -u admin:<redacted>"
+    assert scrub_text(f"true;mysql -password {S}") == "true;mysql -p<redacted> <redacted>"
+    # In an argument list no shell splits a word, so nothing is read into it.
+    assert scrub_args(["a;curl", "-u", "name:x"]) == ["a;curl", "-u", "name:x"]
+    # Where the second reading hides nothing, the text is the first reading's to the last space.
+    assert scrub_text("true;sshpass -p $(cat pwfile) ssh host  ") == "true;sshpass -p $(cat pwfile) ssh host  "
+
+
 # ---------------------------------------------------------------- other places a secret was printed
 
 
@@ -646,6 +706,6 @@ def test_time_grows_in_step_with_the_input():
             best = min(best, time.perf_counter() - start)
         return best
 
-    for unit in ("--password-stdin ", "TOKEN=$(a ", "auth:a:", "mysql -pa ; ", "x <<< "):
+    for unit in ("--password-stdin ", "TOKEN=$(a ", "auth:a:", "mysql -pa ; ", "x <<< ", "x;curl -u a:b "):
         small, large = seconds(unit * 3_000), seconds(unit * 24_000)
         assert large < small * 28 + 0.05, (unit, small, large)

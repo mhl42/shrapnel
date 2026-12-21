@@ -484,6 +484,11 @@ _CONTAINER_TOOLS = ("docker", "podman", "nerdctl")  # docker [compose] exec [opt
 _EXEC_VALUE_FLAGS = frozenset({"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--detach-keys", "--index"})
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CURL_CLUSTER = re.compile(r"^-[A-Za-z#]{1,8}u$")  # -sSu name:password
+# A separator with no space after it, and the word that follows: /srv&&curl, true;mysql, x|curl.
+# The word is outside quotes, since it holds none, and the separator is not escaped. It may be
+# empty, when the separator ends its word: /srv&& curl.
+_GLUED = re.compile(r"(?<!\\)(?:&&|[;|])([^;|&\"'`]*)$")
+_FOLLOWED = frozenset({"curl", "sshpass", *_MYSQL, *_WRAPPERS, *_CONTAINER_TOOLS})
 
 
 @lru_cache(maxsize=4096)
@@ -521,6 +526,31 @@ def _flag_about_a_secret(word: str) -> bool:
 
 def _program(word: str) -> str:
     return re.split(r"[\\/]", word.strip("\"'"))[-1].lower().removesuffix(".exe")
+
+
+def _followed(word: str) -> bool:
+    return _program(word.lstrip("$(`")) in _FOLLOWED
+
+
+def _glued_start(words: list[str]) -> bool:
+    """Does a command with rules here start after a separator inside a word?
+
+    It does in /srv&&curl, and in `/srv&& curl` and `/srv&&NAME=value curl`, where the program
+    is the next word that is not NAME=value.
+    """
+    after = ""  # the next word that is not NAME=value
+    for word in reversed(words):
+        # One that stands alone, and a ";" that ends a word, are read as separators already.
+        if (";" in word or "|" in word or "&&" in word) and word not in _SEPARATORS:
+            m = _GLUED.search(word)
+            part = m.group(1) if m else None
+            if part == "" and word.endswith(";"):
+                part = None
+            if part is not None and (_followed(part) if part and not _ASSIGNMENT.match(part) else _followed(after)):
+                return True
+        if not _ASSIGNMENT.match(word):
+            after = word
+    return False
 
 
 def _new_command(where: dict) -> None:
@@ -703,12 +733,16 @@ def _prose(key: str, rest: list[str]) -> bool:
     )
 
 
-def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] | None = None) -> tuple[list[str | None], bool]:
+def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] | None = None,
+                    first: list[str | None] | None = None) -> tuple[list[str | None], bool]:
     """Hide credentials in a run of words: arguments, or the words of one command line.
 
-    `gaps` is the white space in front of each word, when the words come from text. Returns
-    the words to print (None for one that is dropped) and whether a credential was certain.
+    `gaps` is the white space in front of each word, when the words come from text. `first` is
+    the result of the first reading, given for the second, in which a separator inside a word
+    starts a command. Returns the words to print (None for one that is dropped) and whether a
+    credential was certain.
     """
+    glued = first is not None
     out: list[str | None] = []
     found = False
     state = {"after": None, "key": "", "first": True, "shell": shell, "value_at": None, "stuck": False}
@@ -819,14 +853,20 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 state["after"], state["key"] = "next", "password"
             elif depth < 4 and len(word) >= 2 and word[0] in "\"'" and _closing_quote(word, 0) == len(word) - 1:
                 # A quoted stretch is one argument: a header, or a command line handed to a shell.
-                inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
-                out.append(word[0] + inner + word[0])
-                found = found or hit
+                if glued and first[i] is not None:
+                    out.append(first[i])  # it reads the same whichever program it belongs to
+                else:
+                    inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
+                    out.append(word[0] + inner + word[0])
+                    found = found or hit
             elif depth < 4 and not _SCHEME.match(word) and len(_split(word)) > 3:
                 # An argument that is itself several words: `sh -c "..."`, "Authorization: Bearer x".
-                inner, hit = _scrub_argument(word, depth + 1, shell)
-                out.append(inner)
-                found = found or hit
+                if glued and first[i] is not None:
+                    out.append(first[i])
+                else:
+                    inner, hit = _scrub_argument(word, depth + 1, shell)
+                    out.append(inner)
+                    found = found or hit
             else:
                 state["value_at"] = None
                 scrubbed, hit = _scrub_word(word, state)
@@ -842,6 +882,11 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
         login_seen = login_seen or word.lower() in ("login", "machine")
         if words[i].endswith(";") and not words[i].endswith("\\;"):
             _new_command(where)  # cd /srv; curl ...
+        elif (glued and ("|" in words[i] or "&&" in words[i] or ";" in words[i]) and words[i] not in _SEPARATORS
+              and (m := _GLUED.search(words[i]))):
+            _new_command(where)  # cd /srv&&curl ..., cd /srv&& curl ...
+            if m.group(1):
+                _track(where, m.group(1))
         state["first"] = False
         i += 1
 
@@ -858,7 +903,41 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                     out[k] = REDACTED
                     found = found or (not is_reference(_bare(words[k])) and len(_bare(words[k])) >= 8)
             break  # one login per command line is enough to look at
+
+    # cd /srv&&curl -u name:password, true;mysql -pPASSWORD, cd /srv&& curl ...: the walk above took
+    # `/srv&&curl` and `/srv&&` for words, so it did not see curl as a command. Text with such a word
+    # is read a second time, with a command starting after each separator inside or at the end of
+    # a word. The second reading only adds: it is used where it hides more than the first one and
+    # shows nothing that the first one hid, and nowhere else.
+    joined = "".join(words) if gaps is not None and not glued and len(words) > 1 else ""  # one word has nothing after it
+    if (";" in joined or "|" in joined or "&&" in joined) and _glued_start(words):
+        again, hit = _scrub_sequence(words, depth, shell, gaps, first=out)
+        found = found or hit
+        k = 0
+        while k < len(words):
+            end = k + 1
+            while end < len(words) and (again[end] is None or out[end] is None):
+                end += 1  # one text shown for several words, as for $(...)
+            once = out[k] + "".join(gaps[j] + out[j] for j in range(k + 1, end) if out[j] is not None)
+            twice = again[k] + "".join(gaps[j] + again[j] for j in range(k + 1, end) if again[j] is not None)
+            if twice != once and _hides_more(once, twice):
+                out[k:end] = again[k:end]
+            k = end
     return out, found
+
+
+def _hides_more(shown: str, other: str) -> bool:
+    """True when `other` is `shown` with more of it hidden: what `other` shows, `shown` shows, in order."""
+    pieces = other.split(REDACTED)
+    if len(pieces) == 1 or not shown.startswith(pieces[0]) or not shown.endswith(pieces[-1]):
+        return False
+    at, stop = len(pieces[0]), len(shown) - len(pieces[-1])
+    for piece in pieces[1:-1]:
+        at = shown.find(piece, at, stop)
+        if at < 0:
+            return False
+        at += len(piece)
+    return at <= stop
 
 
 def _scrub_argument(text: str, depth: int, shell: bool) -> tuple[str, bool]:
