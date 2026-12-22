@@ -1185,3 +1185,28 @@ def test_time_grows_in_step_with_the_input():
     for unit in ("--password-stdin ", "TOKEN=$(a ", "auth:a:", "mysql -pa ; ", "x <<< ", "x;curl -u a:b "):
         small, large = seconds(unit * 3_000), seconds(unit * 24_000)
         assert large < small * 28 + 0.05, (unit, small, large)
+
+
+@pytest.mark.parametrize("command", [
+    'curl -u "$A:$B" https://x.example', "curl -u $A:$B https://x.example", 'curl -u "admin:${PW}" https://x.example',
+    'curl -u "admin:$(cat pwfile)" https://x.example', 'curl -u"$A:$B" https://x.example', "curl --user=admin:$PW https://x.example",
+    'mysql -p"$PW" app', "mysql -p$PW app", 'mysqldump -p"${PW}" app', 'sshpass -p"$PW" ssh host', "cd /srv&&mysql -p$PW app",
+])
+def test_a_password_passed_through_a_variable_is_hidden_and_not_reported(command):
+    assert "<redacted>" in scrub_text(command)
+    assert not text_has_credential(command)
+
+
+@pytest.mark.parametrize("command", [
+    # single quotes expand nothing, a mixed-case name may be a password, and more than a variable is a literal
+    "mysql -p'$PW' app", "curl -u 'admin:$pw' https://x.example", 'mysql -p"$ecr3tPw" app', 'mysql -p"$PW"abc123 app',
+    'curl -u "admin:${PW}x9Zk2" https://x.example', "curl -u $A:hunter2hunter2 https://x.example",
+])
+def test_a_literal_password_next_to_a_variable_is_still_reported(command):
+    assert "<redacted>" in scrub_text(command)
+    assert text_has_credential(command)
+
+
+def test_an_argument_list_expands_only_braces():
+    assert not args_have_credential("mysql", ["-p${PW}", "app"])
+    assert args_have_credential("mysql", ["-p$PW", "app"])

@@ -222,6 +222,20 @@ def _may_show(value: str, shell: bool) -> bool:
     return shell and bool(_SHELL_VARIABLE.match(v) or (v.rstrip(")") and set(v.rstrip(")")) <= {"*"}))
 
 
+_VARIABLE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_SHELL_VALUE = re.compile(r"\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|\([^()]*\))|%[A-Za-z_][A-Za-z0-9_]*%|`[^`]*`")
+
+
+def _from_elsewhere(password: str, shell: bool) -> bool:
+    """mysql -p"$PW", curl -u "$NAME:$PW": the password is all of it a variable or a command's output.
+
+    It stays hidden, but no credential is written there. In single quotes a shell expands
+    nothing, and a name in mixed case may be a password that starts with a "$".
+    """
+    v = password.strip('"')
+    return bool(_VARIABLE.fullmatch(v) or (shell and _SHELL_VALUE.fullmatch(v)))
+
+
 # ---------------------------------------------------------------- question 3: is it a credential
 
 # A value that points at another variable instead of holding the secret.
@@ -1028,7 +1042,7 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 i = span[0]
             elif after == "userpass" and ":" in word:
                 out.append(word.split(":", 1)[0] + ":" + REDACTED)  # curl -u name:password
-                found = True
+                found = found or not _from_elsewhere(word.split(":", 1)[1], shell)
             elif _FLAG.match(_dashes(word)):
                 # A flag where the value was expected: --no-auth --token VALUE. Whichever flag
                 # the value belongs to, it must not be the one word left showing, so the flag
@@ -1045,15 +1059,15 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 where["secret_flag"] = True
             if (program in _MYSQL or program == "sshpass") and word.startswith("-p") and not word.startswith("--") and len(word) > 2:
                 out.append("-p" + REDACTED)  # mysql -pPASSWORD, with no space
-                found = True
+                found = found or not _from_elsewhere(word[2:], shell)
             elif program == "curl" and len(word) > 2 and (word.startswith("--user=") or (word.startswith("-u") and not word.startswith("--"))):
                 flag = "--user=" if word.startswith("--") else "-u"  # curl -uname:password
-                name, colon, _ = word[len(flag):].partition(":")
+                name, colon, password = word[len(flag):].partition(":")
                 if _may_show(word[len(flag):], shell):
                     out.append(word)
                 else:
                     out.append(flag + (name + ":" if colon else "") + REDACTED)
-                    found = found or bool(colon)
+                    found = found or (bool(colon) and not _from_elsewhere(password, shell))
             elif program == "curl" and (word in ("-u", "--user") or _CURL_CLUSTER.match(word)):
                 out.append(word)
                 state["after"] = "userpass"
