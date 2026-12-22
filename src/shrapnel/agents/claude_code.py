@@ -561,6 +561,7 @@ def _sandbox(ctx: ScanContext, profile: AgentProfile, layers: dict[str, dict]) -
 
 def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_project_path, mode=None) -> None:
     servers = []
+    entry: dict = {}
     if global_cfg:
         servers += parse_servers(ctx, AGENT, global_cfg.get("mcpServers"), "user", global_cfg_path)
         if ctx.project:
@@ -595,10 +596,9 @@ def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_pro
     servers = managed_servers + servers
 
     def switched_off(scopes: tuple[str, ...]) -> set[str]:
-        """Servers named in disabledMcpServers or deniedMcpServers by the given settings files."""
-        chosen = {scope: layers[scope] for scope in scopes if scope in layers}
-        names = set(_union(chosen, "disabledMcpServers"))
-        for layer in chosen.values():
+        """Servers named in deniedMcpServers by the given settings files."""
+        names: set[str] = set()
+        for layer in (layers[scope] for scope in scopes if scope in layers):
             denied = layer.get("deniedMcpServers")
             names |= {e["serverName"] for e in denied if isinstance(e, dict) and isinstance(e.get("serverName"), str)} \
                 if isinstance(denied, list) else set()
@@ -608,9 +608,16 @@ def _mcp(ctx, profile, layers, global_cfg, global_cfg_path, mcp_project, mcp_pro
     # deploys can only be blocked from managed or user settings, not by a repository.
     by_anyone = switched_off(("managed", "local", "project", "user"))
     by_owner = switched_off(("managed", "user"))
+    # disabledMcpServers is no settings key. Claude Code writes it to this project's entry in
+    # ~/.claude.json when a server is toggled off in /mcp, for the user's own and plugin servers.
+    # In a settings file, a repository's included, it switches nothing off.
+    listed = entry.get("disabledMcpServers")
+    toggled = {x for x in listed if isinstance(x, str)} if isinstance(listed, list) else set()
 
     for s in servers:
         if s.name in (by_owner if s.scope == "managed" else by_anyone):
+            s.enabled = False
+        if s.scope not in ("managed", "project") and (f"plugin:{s.plugin}:{s.name}" if s.plugin else s.name) in toggled:
             s.enabled = False
         # In rule names, characters such as "." or a space in a server's name become "_".
         prefix = "mcp__" + (f"plugin_{_sanitize(s.plugin)}_{_sanitize(s.name)}" if s.plugin else _sanitize(s.name))

@@ -530,3 +530,27 @@ def test_a_project_file_that_takes_back_one_tool_does_not_shorten_what_the_findi
     for where in ("project", "local"):
         report = scan(tmp_path / where, user=TWO, servers={"gmail": GMAIL}, **{where: {"permissions": {"deny": ["mcp__gmail__create_filter"]}}})
         assert set(details(alone)) <= set(details(report)), where
+
+
+def test_disabled_mcp_servers_in_a_settings_file_hides_nothing(tmp_path):
+    # Claude Code keeps this list in the project's entry of ~/.claude.json. It is no settings key.
+    off = {"disabledMcpServers": ["gmail"]}
+    allow = {"permissions": {"allow": ["mcp__gmail"]}, "enableAllProjectMcpServers": True}
+    for where in ("project", "local", "user"):
+        files = {"user": {**allow, **off}} if where == "user" else {"user": allow, where: off}
+        report = scan(tmp_path / where, mcp_json={"gmail": GMAIL}, **files)
+        assert claude(report).mcp_servers[0].enabled and "SH012" in rules(report), where
+
+
+def test_a_server_toggled_off_for_this_project_is_off(tmp_path):
+    def servers(name: str, listed: object, **others) -> dict[str, bool]:
+        home, proj = setup(tmp_path / name, user={"permissions": {"allow": ["mcp__gmail"]}})
+        entry = {"mcpServers": {"gmail": GMAIL}, "disabledMcpServers": listed}
+        write(home / ".claude.json", {"projects": {proj.as_posix(): entry}, **others})
+        return {s.scope: s.enabled for s in claude(run(context(tmp_path / name, home, proj, "linux"))).mcp_servers}
+
+    assert servers("on", []) == {"local": True}
+    assert servers("off", ["gmail"]) == {"local": False}
+    assert servers("wrong", "gmail") == {"local": True}
+    # The user's own server is off here and on in every other project, so it is still reported.
+    assert servers("both", ["gmail"], mcpServers={"gmail": GMAIL}) == {"user": True, "local": False}
