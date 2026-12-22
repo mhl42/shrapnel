@@ -61,8 +61,11 @@ _PATH_START = rf"(?:(?<![{_PATH_CHAR}.~-])|(?<=(?<![{_PATH_CHAR}.~/\\-])-[A-Za-z
 # Where the home folder's name must not end: inside a longer name. With home /home/john these
 # are other people's folders: /home/johnny, /home/john.doe, /home/john-old, /home/john%20smith
 # and /home/john smith/x. A full stop that ends a sentence, and a space before a second
-# argument that is not a path, do end the name.
-_HOME_END = r"(?![\w+@~-])(?!\.\w)(?!%[0-9A-Fa-f]{2})(?! \w[^\s/\\'\"]*[\\/])"
+# argument, do end the name.
+_HOME_END = r"(?![\w+@~-])(?!\.\w)(?!%[0-9A-Fa-f]{2})"
+# A space can belong to a longer name only where a path may hold one: in a path that starts the
+# text or stands right after a quote. In `ls /home/john src/x` it ends the argument.
+_NAME_GOES_ON = re.compile(r" \w[^\s/\\'\"]*[\\/]")
 
 
 def _home_pattern(home: PurePath) -> re.Pattern | None:
@@ -131,6 +134,11 @@ class PathDisplay:
 
     def text(self, value: str) -> str:
         """Replace every spelling of the home folder inside `value` with ~."""
+        def shown(m: re.Match) -> str:
+            start = m.start()
+            spaced = start == 0 or m.string[start - 1] in "\"'"
+            return m.group(0) if spaced and _NAME_GOES_ON.match(m.string, m.end()) else "~"
+
         for pat in self._patterns:
-            value = pat.sub("~", value)
+            value = pat.sub(shown, value)
         return value

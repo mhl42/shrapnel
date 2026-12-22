@@ -242,3 +242,12 @@ def test_titles_replace_the_home_folder_before_they_are_cut(tmp_path):
     assert "~/x" in titles["SH002"]
     for name, text in outputs(report).items():
         assert "zaphod" not in text, name
+
+
+def test_home_is_found_before_a_relative_path():
+    show = PathDisplay(PurePosixPath("/home/john"))
+    for text, shown in (("ls /home/john src/x", "ls ~ src/x"), ("rsync -a /home/john backup/x", "rsync -a ~ backup/x"),
+                        ("tool --root=/home/john docs/a.md", "tool --root=~ docs/a.md"),
+                        ("sh -c 'ls /home/john src/x'", "sh -c 'ls ~ src/x'"), ("cp '/home/john' src/x", "cp '~' src/x")):
+        assert show.text(text) == shown
+    assert PathDisplay(PureWindowsPath(r"C:\Users\John")).text(r"dir C:\Users\John src\x") == r"dir ~ src\x"
