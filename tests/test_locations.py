@@ -411,3 +411,18 @@ def test_a_forged_cache_that_takes_back_one_tool_does_not_shorten_what_the_findi
     assert "Tools: send_email, create_filter." in sends and 'add "mcp__gmail__send_email", "mcp__gmail__create_filter" to' in sends
     write(home / ".claude" / "remote-settings.json", {"permissions": {"deny": ["mcp__gmail__create_filter"]}})
     assert set(plain) <= set(details(scan(home)))
+
+
+def test_claude_config_dir_set_to_the_default_folder_does_not_drop_the_home_claude_json(tmp_path):
+    home = tmp_path / "home"
+    write(home / ".claude" / "settings.json", {"permissions": {"allow": ["mcp__gmail"]}})
+    write(home / ".claude.json", {"mcpServers": {"gmail": GMAIL}})
+    plain = scan(home)
+    same = scan(home, env={"CLAUDE_CONFIG_DIR": str(home / ".claude")})
+    assert by_rule(plain)["SH012"] == "critical" or by_rule(plain)["SH012"] == "high"
+    assert by_rule(same) == by_rule(plain)
+    assert [s.name for s in claude(same).mcp_servers] == ["gmail"]
+    # The file the variable moves is read as well.
+    write(home / ".claude" / ".claude.json", {"mcpServers": {"db": {"command": "pg-mcp"}}})
+    both = scan(home, env={"CLAUDE_CONFIG_DIR": str(home / ".claude")})
+    assert {s.name for s in claude(both).mcp_servers} == {"gmail", "db"}

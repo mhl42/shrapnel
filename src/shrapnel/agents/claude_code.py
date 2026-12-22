@@ -65,7 +65,9 @@ def scan(ctx: ScanContext) -> AgentProfile | None:
     """
     default = ctx.home / ".claude"
     switches: list[tuple[str, str]] = []
-    if ctx.moved("CLAUDE_CONFIG_DIR", default):
+    # Also when it names the default folder: that moves nothing but .claude.json, which Claude Code
+    # then keeps in ~/.claude, while one started without the variable reads ~/.claude.json.
+    if ctx.env("CLAUDE_CONFIG_DIR"):
         switches.append(("CLAUDE_CONFIG_DIR", "without CLAUDE_CONFIG_DIR"))
     plugin_dirs = {d / "plugins" for d in ctx.claude_dirs()}
     if ctx.env("CLAUDE_CODE_PLUGIN_CACHE_DIR") and Path(ctx.env("CLAUDE_CODE_PLUGIN_CACHE_DIR")) not in plugin_dirs:
