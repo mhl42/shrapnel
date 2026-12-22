@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..context import ScanContext
 from ..model import AgentProfile, Hook, McpServer, Severity
+from ..redact import cut_shown
 from ..util import read_json
 from .claude_code import covers_home
 from ..capabilities import ASKS, AUTO, BLOCKED, READ, ToolPolicy, assess, match_any
@@ -197,7 +198,7 @@ def _scan_once(ctx: ScanContext) -> AgentProfile | None:
                 "SH005",
                 Severity.MEDIUM,
                 AGENT,
-                f"Repository hook on {hook.event} runs '{ctx.show.text(hook.command)[:60]}'",
+                f"Repository hook on {hook.event} runs '{cut_shown(ctx.show.text(hook.command), 60)}'",
                 "A hook in the repository's .codex folder runs on every teammate's machine with their "
                 "full rights once they trust the project. Review changes to it like code.",
                 path,

@@ -18,6 +18,7 @@ from shrapnel.redact import (
     SECRET_VALUE,
     args_have_credential,
     bearer_in_header,
+    cut_shown,
     looks_like_inline_secret,
     rule_has_credential,
     scrub_args,
@@ -405,6 +406,20 @@ def test_hostile_input_does_not_stall_the_scrubber():
         '"' + '\\"' * 100000, "'" * 100001, "\"'" * 100000, '"a ' * 60000, "Authorization: " + "x " * 100000,
         "--token " * 50000, "a=b;" * 50000, '"' * 5 + "(" * 100000, "echo " + "x " * 50000 + "| docker login --password-stdin",
         "echo x | --password-stdin " * 20000, "a=b;" * 100000, "login password x " * 30000,
+        "a&& curl -u b:c " * 10000, "/srv&& " * 30000, "a&&A=1 " * 25000 + "curl",
+        "a;curl -u b:c " * 10000, "a;curl " * 20000, "a&&sudo;mysql|" * 20000,
+        "x://h,y://a:b@h " * 12000, "x://h," + "y://a:b@" * 25000,
+        "x://a@" * 20000, "x://a:b@h," * 15000, "x://" + "a@" * 100000 + "/", "x://h/" + "y://" * 50000 + "@",
+        '{"u":"https://h",' + '"token":"a",' * 15000, '"https://h"' + "token:'" * 30000, '"https://h"' + 'token="a\\"' * 20000, '"https://h",' + "token=" * 60000,
+        '\\"token\\":\\"a\\",' * 30000, 'token\\":\\"' * 40000, 'token\\":' * 60000, '\\"' * 150000,
+        "x://db" + ";sid=a1b2c3d4e5f6" * 15000, "x://db" + ";jsessionid=" * 20000,
+        "x://db" + ";password=a" * 20000, "x://db" + ";password=" * 20000, "x://db" + ";token=b;key=c;x" * 10000, "x://db" + ";" * 200000,
+        "$env:X_PASS='a1b2c3d4' " * 15000, '"DB_PASS":"a1b2c3",' * 20000, "x_PASS=" * 40000, "PASS=" * 50000, "a" * 200000 + "_PWD=a1b2c3",
+        "x_pass=word" * 20000, "DB_PASS=a " * 20000, "'DB_PASS=a b' " * 7000,
+        '\\"token\\": \\"a\\", ' * 20000, '\\"Authorization\\":\\"Bearer ' * 10000,
+        "x " + '"token": "a", ' * 15000, "x '" + '"token": "a", ' * 15000 + "'", "x " + '"token": "' * 25000,
+        '"Authorization" = ' * 12000, "X_PWD = a1b2c3 " * 15000,
+        "TOKEN = a " * 20000, "TOKEN = 'Bearer a' " * 15000, "a" * 200000 + " = x",
     ]
     for text in hostile:
         start = time.perf_counter()
@@ -569,6 +584,64 @@ def test_program_rules_stay_tied_to_the_command_position(text):
     assert not text_has_credential(text)
 
 
+GLUED_CASES = [
+    (f"cd /srv&&curl -u admin:{S} https://x.example/api", "cd /srv&&curl -u admin:<redacted> https://x.example/api"),
+    (f"true;mysql -uroot -p{S} app", "true;mysql -uroot -p<redacted> app"),
+    (f"cat body.json|curl -u admin:{S} -d @- https://x.example", "cat body.json|curl -u admin:<redacted> -d @- https://x.example"),
+    (f"false||curl --user admin:{S} https://x.example", "false||curl --user admin:<redacted> https://x.example"),
+    (f"cd /srv &&/usr/bin/curl -uadmin:{S} https://x.example", "cd /srv &&/usr/bin/curl -uadmin:<redacted> https://x.example"),
+    (f"cd /srv&&sudo mysql -p{S}", "cd /srv&&sudo mysql -p<redacted>"),
+    (f"cd /srv;docker exec db mysqldump -p{S} app", "cd /srv;docker exec db mysqldump -p<redacted> app"),
+    (f"for h in a b;do curl -u admin:{S} https://$h.example; done", "for h in a b;do curl -u admin:<redacted> https://$h.example; done"),
+    (f"true;sshpass -p {S} ssh host", "true;sshpass -p <redacted> ssh host"),
+    (f"true;curl -u admin:{S} https://x.example;mysql -p{S} db", "true;curl -u admin:<redacted> https://x.example;mysql -p<redacted> db"),
+    # The separator ends its word, or NAME=value stands between it and the program.
+    (f"cd /srv&& curl -u admin:{S} https://x.example", "cd /srv&& curl -u admin:<redacted> https://x.example"),
+    (f"cat body.json| curl -u admin:{S} https://x.example", "cat body.json| curl -u admin:<redacted> https://x.example"),
+    (f"false|| curl --user admin:{S} https://x.example", "false|| curl --user admin:<redacted> https://x.example"),
+    (f"true&& mysql -uroot -p{S} app", "true&& mysql -uroot -p<redacted> app"),
+    (f"cd /srv&&HTTPS_PROXY=http://p:3128 curl -u admin:{S} https://x.example",
+     "cd /srv&&HTTPS_PROXY=http://p:3128 curl -u admin:<redacted> https://x.example"),
+    (f"cd /srv&& LANG=C TZ=UTC mysql -p{S}", "cd /srv&& LANG=C TZ=UTC mysql -p<redacted>"),
+    # The first reading hides this JWT from its second part on, the second reading all of it.
+    ("true;mysql -uroot -pey" + "JhbGciOiJIUzI1NiJ9.ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlTEVBSw app", "true;mysql -uroot -p<redacted> app"),
+]
+
+
+@pytest.mark.parametrize("text,shown", GLUED_CASES)
+def test_program_rules_apply_after_a_separator_with_no_space(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_rule(f"Bash({text}:*)") == f"Bash({shown}:*)"
+    assert scrub_args(["bash", "-c", text]) == ["bash", "-c", shown]
+    assert args_have_credential("bash", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    "make clean&&make", "a&&b||c;d|e", "find . -name '*;*' -print", "echo 'done;curl' -u name:x", 'echo "a&&mysql" -pfoo', "echo a\\;curl -u name:x",
+    "cd /srv&&xcurl -u name:x", "true;mysqlx -pfoo", "ls|sort -u name:x", "true;sudo -u www ls", "cd /srv&&curl -sS https://x.example/menu",
+    "true;mysql -uroot --protocol=tcp -e 'select 1'", "true;sshpass -p $(cat pwfile) ssh host",
+    "cd /srv&& ls -la", "make clean&& make", "ls| sort -u name:x", "false|| curl -sS https://x.example/menu", "echo 'a|' curl -u name:x",
+    "grep a\\| curl -u name:x", "cd /srv&&LANG=C ls -u name:x",
+])
+def test_a_separator_with_no_space_changes_nothing_else(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+
+
+def test_a_command_after_a_separator_with_no_space_only_adds_to_what_is_hidden():
+    # What the first reading hides stays hidden: the login after a URL that happens to end in
+    # ";sudo", and the word after a flag that mysql would read as -p and its password.
+    assert scrub_text(f"curl https://x.example/a;sudo -u admin:{S}") == "curl https://x.example/a;sudo -u admin:<redacted>"
+    assert scrub_text(f"true;mysql -password {S}") == "true;mysql -p<redacted> <redacted>"
+    # In an argument list no shell splits a word, so nothing is read into it.
+    assert scrub_args(["a;curl", "-u", "name:x"]) == ["a;curl", "-u", "name:x"]
+    # Where the second reading hides nothing, the text is the first reading's to the last space.
+    assert scrub_text("true;sshpass -p $(cat pwfile) ssh host  ") == "true;sshpass -p $(cat pwfile) ssh host  "
+
+
 # ---------------------------------------------------------------- other places a secret was printed
 
 
@@ -587,6 +660,413 @@ def test_a_session_id_in_a_url_path_is_hidden_and_reported():
     assert scrub_args(["srv", f"https://x.example/a;jsessionid={S}"]) == ["srv", "https://x.example/a;jsessionid=<redacted>"]
     assert scrub_url("https://x.example/a;v=2;lang=en") == "https://x.example/a;v=2;lang=en"
     assert not url_has_credential("https://x.example/a;v=2;lang=en")
+
+
+LATER_LOGINS = [
+    (f"es-tool --hosts https://elastic:{S}@es1:9200,https://elastic:{S}@es2:9200 health",
+     "es-tool --hosts https://<redacted>@es1:9200,https://<redacted>@es2:9200 health"),
+    (f"celery -b 'redis://:{S}@r1:6379/0;redis://:{S}@r2:6379/0' worker", "celery -b 'redis://<redacted>@r1:6379/0;redis://<redacted>@r2:6379/0' worker"),
+    (f"ETCD=https://root:{S}@etcd1:2379,https://root:{S}@etcd2:2379 ./run", "ETCD=https://<redacted>@etcd1:2379,https://<redacted>@etcd2:2379 ./run"),
+    (f"tool https://h1.example/x,https://u:{S}@h2.example/y,https://u:{S}@h3.example",
+     "tool https://h1.example/x,https://<redacted>@h2.example/y,https://<redacted>@h3.example"),
+    (f"tool https://a.example/web/2024/https://u:{S}@b.example/x", "tool https://a.example/web/2024/https://<redacted>@b.example/x"),
+    (f"tool https://a.example/x,https://{S}@b.example/y", "tool https://a.example/x,https://<redacted>@b.example/y"),
+    # Read as one URL, the first one's host runs to the last "@", and all of that was hidden already.
+    (f"es-tool --hosts https://es1:9200,https://elastic:{S}@es2:9200 health", "es-tool --hosts https://<redacted>@es2:9200 health"),
+]
+
+
+@pytest.mark.parametrize("text,shown", LATER_LOGINS)
+def test_a_login_on_a_later_url_in_the_same_word_is_hidden(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert "LEAK" not in command_line("sh", ["-c", text])
+    assert "LEAK" not in " ".join(scrub_args(text.split()))
+    assert args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    "es-tool --hosts https://es1:9200,https://es2:9200 health", "celery -b 'redis://r1:6379/0;redis://r2:6379/0' worker",
+    "tool --remotes ssh://git@github.com/a/b.git,ssh://git@gitlab.com/c/d.git", "tool rsync://backup@h1/data,rsync://backup@h2/data",
+    "tool --mirror https://example.com/web/2024/https://other.example/x", "tool https://example.com/redirect/https://other.example/users/bob@example.com",
+    "tool s3://bucket/key,s3://bucket2/key@v2", "tool https://a.example/x,mailto:bob@example.com", "curl https://example.com/a,b/c",
+    "tool https://registry.example/@acme/pkg,https://registry.example/@acme/pkg2",
+])
+def test_later_urls_without_a_secret_login_are_left_as_written(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_args(text.split()) == text.split()
+
+
+def test_a_pointer_in_a_later_login_stays_as_written():
+    # The first login is hidden whatever it is, as before. Only a literal one is hidden further on.
+    assert scrub_text("tool https://${USER}:${PASS}@h1,https://${USER}:${PASS}@h2") == "tool https://<redacted>@h1,https://${USER}:${PASS}@h2"
+    assert scrub_text("tool https://$USER:$PASS@h1,https://$USER:$PASS@h2") == "tool https://<redacted>@h1,https://$USER:$PASS@h2"
+    assert not text_has_credential("tool https://${USER}:${PASS}@h1,https://${USER}:${PASS}@h2")
+    # Nothing expands $NAME in an argument list, so there it is hidden.
+    assert scrub_args(["tool", "https://a.example/x,https://u:$PASS@h2"]) == ["tool", "https://a.example/x,https://<redacted>@h2"]
+
+
+AFTER_A_URL = [
+    ('{"baseUrl":"https://api.example.com","apiKey":"%s"}' % S, '{"baseUrl":"https://api.example.com","apiKey":<redacted>'),
+    ('{"url":"https://db.example/x","user":"bob","password":"hunter2"}', '{"url":"https://db.example/x","user":"bob","password":<redacted>'),
+    ('{"a":"https://h1.example","b":"https://auth.internal:8443/x","token":"%s","c":1}' % S,
+     '{"a":"https://h1.example","b":"https://auth.internal:8443/x","token":<redacted>'),
+    ("{'url':'https://h.example','api_key':'%s'}" % S, "{'url':'https://h.example','api_key':<redacted>"),
+    ('{"type":"http","url":"https://api.example.com/mcp/","headers":{"Authorization":"Bearer %s"}}' % S,
+     '{"type":"http","url":"https://api.example.com/mcp/","headers":{"Authorization":<redacted>'),
+]
+
+
+@pytest.mark.parametrize("blob,shown", AFTER_A_URL)
+def test_a_key_after_a_url_in_the_same_word_hides_its_value(blob, shown):
+    quote = '"' if "'" in blob else "'"
+    text = f"mcp-tool --config {quote}{blob}{quote}"
+    assert scrub_text(text) == f"mcp-tool --config {quote}{shown}{quote}"
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash(mcp-tool --config {quote}{shown}{quote})"
+    assert scrub_args(["node", "server.js", "--config", blob]) == ["node", "server.js", "--config", shown]
+    assert args_have_credential("node", ["server.js", "--config", blob])
+
+
+def test_a_key_after_a_url_without_json_around_it():
+    assert scrub_text(f'mcp-tool --url="https://h.example";token="{S}"') == 'mcp-tool --url="https://h.example";token=<redacted>'
+    assert scrub_text(f"tool 'https://h.example',token:'{S}'") == "tool 'https://h.example',token:<redacted>"
+
+
+@pytest.mark.parametrize("pair", [
+    '"tokens":5', '"apiKeyName":"primary"', '"maxTokens":4096', '"password":""', '"password":null', '"apiKey":"${API_KEY}"', '"apiKey":"<your-api-key>"',
+    '"passwordFile":"/run/secrets/pw"', '"tokenUrl":"https://login.example.com/oauth/token"', '"credentials":"include"', '"auth":"oauth2-client-credentials"',
+    '"password":"changeme"', '"sessionToken":"abc123"', '"primaryKey":"customer_account_id"', '"token_type":"Bearer"', '"secretName":"prod/db"',
+    '"Authorization":"Bearer ${GITHUB_TOKEN}"', '"Authorization":"Bearer"', '"Authorization":"Basic realm"',
+])
+def test_what_follows_a_url_and_is_no_credential_stays_as_written(pair):
+    # After a URL a key is less certain than in front of it. A word, a number, a pointer, a
+    # placeholder and a path are left as they were.
+    text = "mcp-tool --config '{\"url\":\"https://h.example\"," + pair + "}'"
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    blob = '{"url":"https://h.example",' + pair + "}"
+    assert scrub_args(["node", "server.js", "--config", blob]) == ["node", "server.js", "--config", blob]
+
+
+def test_a_key_after_a_url_only_adds_to_what_is_hidden():
+    # The URL in front is scrubbed as before. Where the old reading took part of the value for
+    # the URL's login, or hid the query, nothing it hid comes back.
+    assert scrub_text('x \'{"url":"https://u:%s@h.example/x?t=1","apiKey":"%s"}\'' % (S, S)) == 'x \'{"url":"https://<redacted>@h.example/x?<redacted>\''
+    assert scrub_text('x \'{"url":"https://h.example:8080","token":"abc@%s"}\'' % S) == 'x \'{"url":"https://<redacted>\''
+    assert scrub_text('x \'{"a":"https://h1.example/x","b":"https://u:%s@h2.example","apiKey":"%s"}\'' % (S, S)) == \
+        'x \'{"a":"https://h1.example/x","b":"https://<redacted>@h2.example","apiKey":<redacted>\''
+
+
+ESCAPED_QUOTES = [
+    ('curl -d "{\\"token\\":\\"%s\\"}" https://x.example' % S, 'curl -d "{\\"token\\":<redacted>" https://x.example'),
+    ('curl -d "{\\"user\\":\\"bob\\",\\"password\\":\\"hunter2\\"}" https://x.example', 'curl -d "{\\"user\\":\\"bob\\",\\"password\\":<redacted>" https://x.example'),
+    ('mcp-tool --config "{\\"url\\":\\"https://h.example\\",\\"apiKey\\":\\"%s\\"}"' % S, 'mcp-tool --config "{\\"url\\":\\"https://h.example\\",\\"apiKey\\":<redacted>"'),
+    ('mcp-tool --config "{\\"apiKey\\":\\"%s\\",\\"url\\":\\"https://h.example\\"}"' % S, 'mcp-tool --config "{\\"apiKey\\":<redacted>"'),
+]
+
+
+@pytest.mark.parametrize("text,shown", ESCAPED_QUOTES)
+def test_a_key_between_escaped_quotes_hides_its_value(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", shown]
+    assert args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("pair", [
+    '"tokens":5', '"apiKeyName":"primary"', '"maxTokens":4096', '"password":""', '"password":null', '"apiKey":"${API_KEY}"', '"apiKey":"<your-api-key>"',
+    '"passwordFile":"/run/secrets/pw"', '"tokenUrl":"https://login.example.com/oauth/token"', '"credentials":"include"', '"auth":"oauth2-client-credentials"',
+    '"password":"changeme"', '"sessionToken":"abc123"', '"primaryKey":"customer_account_id"', '"token_type":"Bearer"', '"secretName":"prod/db"',
+])
+def test_what_stands_between_escaped_quotes_and_is_no_credential_stays_as_written(pair):
+    text = 'curl -d "{' + pair.replace('"', '\\"') + '}" https://x.example'
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+def test_a_token_shape_in_front_of_a_key_between_escaped_quotes_is_hidden_too():
+    shaped = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    text = 'curl -d "{\\"id\\":\\"%s\\",\\"token\\":\\"%s\\"}"' % (shaped, S)
+    assert scrub_text(text) == 'curl -d "{\\"id\\":\\"<redacted>\\",\\"token\\":<redacted>"'
+
+
+JDBC = "jdbc:sqlserver://db:1433;databaseName=app"
+
+
+@pytest.mark.parametrize("params,shown", [
+    (f";user=sa;password={S}", ";user=sa;password=<redacted>"),
+    (f";user=sa;password={S};encrypt=true", ";user=sa;password=<redacted>"),  # to the end: a password may hold a semicolon
+    (";user=sa;password=hunter2", ";user=sa;password=<redacted>"),
+    (f";accessToken={S}", ";accessToken=<redacted>"),
+    (f";user=sa;password=Ab3/{S}", ";user=sa;password=<redacted>"),  # a slash ends the host, not the password
+    (f";user=sa;password={S}?x#y", ";user=sa;password=<redacted>"),
+    # A session id or a signature that looks random, and a password named on its own.
+    (";jsessionid=8F14E45FCEEA467FA9B62F3C1E1B7D11", ";jsessionid=<redacted>"),
+    (f";sid={S}", ";sid=<redacted>"),
+    (";user=sa;pwd=hunter2", ";user=sa;pwd=<redacted>"),
+])
+def test_a_credential_in_the_parameters_after_a_urls_host_is_hidden(params, shown):
+    text = f'java -jar app.jar "--url={JDBC}{params}"'
+    assert scrub_text(text) == f'java -jar app.jar "--url={JDBC}{shown}"'
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f'Bash(java -jar app.jar "--url={JDBC}{shown}")'
+    assert scrub_args(["java", "-jar", "srv.jar", f"--url={JDBC}{params}"]) == ["java", "-jar", "srv.jar", f"--url={JDBC}{shown}"]
+    assert args_have_credential("java", ["-jar", "srv.jar", f"--url={JDBC}{params}"])
+    assert looks_like_inline_secret("JDBC_URL", JDBC + params)
+
+
+@pytest.mark.parametrize("params", [
+    "", ";encrypt=true;trustServerCertificate=false", ";authentication=ActiveDirectoryIntegrated", ";authentication=ActiveDirectoryServicePrincipal",
+    ";keyStoreAuthentication=JavaKeyStorePassword;keyStoreLocation=/etc/keys/store.jks", ";loginTimeout=30;sessionTimeout=30", ";user=sa;password=${DB_PASSWORD}",
+    ";user=sa;password=", ";applicationName=token-service", ";accessToken=${TOKEN}", ";privateKey=/etc/keys/x.pem", ";user=sa;password=changeme", ";key=primary",
+    ";secretKeyRef=db-credentials", ";passwordless=true", ";tokenCacheSize=100",
+    ";SID=ORCL", ";sig=v2", ";sessionId=8f14e45f-ceea-467f-a9b6-2f3c1e1b7d11", ";pwd=${DB_PWD}", ";pwd=",
+])
+def test_parameters_after_a_urls_host_that_hold_no_credential_stay_as_written(params):
+    text = f"java -jar app.jar --url={JDBC}{params}"
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_args(text.split()) == text.split()
+    assert not looks_like_inline_secret("JDBC_URL", JDBC + params)
+
+
+def test_parameters_after_the_host_of_a_server_url():
+    assert scrub_url(f"https://mcp.example.com;password={S}/mcp") == "https://mcp.example.com;password=<redacted>"
+    assert scrub_url(f"https://mcp.example.com;password=Ab3/{S}/mcp") == "https://mcp.example.com;password=<redacted>"
+    assert url_has_credential(f"https://mcp.example.com;password={S}/mcp")
+    assert scrub_url(f"https://mcp.example.com;jsessionid={S}/mcp") == "https://mcp.example.com;jsessionid=<redacted>"
+    assert url_has_credential(f"https://mcp.example.com;jsessionid={S}/mcp")
+    assert scrub_url("https://mcp.example.com;v=2;lang=en/mcp") == "https://mcp.example.com;v=2;lang=en/mcp"
+    assert not url_has_credential("https://mcp.example.com;v=2;lang=en/mcp")
+    assert scrub_text("curl https://h.example;echo done") == "curl https://h.example;echo done"
+    # A login in front of the host is hidden as before.
+    assert scrub_text(f"x jdbc:sqlserver://sa:{S}@db;password={S}") == "x jdbc:sqlserver://<redacted>@db;password=<redacted>"
+
+
+@pytest.mark.parametrize("text,shown", [
+    (f"MYSQL_PWD={S} mysqldump app", "MYSQL_PWD=<redacted> mysqldump app"),
+    (f"DB_PASS={S} ./run.sh", "DB_PASS=<redacted> ./run.sh"),
+    (f"env SMTP_PASS='{S}' node mail.js", "env SMTP_PASS=<redacted> node mail.js"),
+    (f"ansible-playbook site.yml -e ansible_become_pass={S}", "ansible-playbook site.yml -e ansible_become_pass=<redacted>"),
+    (f"docker run -e dbPass={S} img", "docker run -e dbPass=<redacted> img"),
+    ("cd /srv && REDIS_PASS=123e4567-e89b-12d3-a456-426614174000 ./run.sh", "cd /srv && REDIS_PASS=<redacted> ./run.sh"),
+    ("DB_PASS=Kq7vR2xW ./run.sh", "DB_PASS=<redacted> ./run.sh"),  # eight letters and digits, two of them digits
+    ("MYSQL_PWD=Zq9xK7mP4w/T2vB8nR5cL mysqldump app", "MYSQL_PWD=<redacted> mysqldump app"),  # a slash, but no word in front of it
+    (f'tool "DB_PASS={S} and more"', 'tool "DB_PASS=<redacted>"'),
+    # The name need not start the word: after a separator, $env:, a flag and its "=", or in quotes before a colon.
+    (f"cd /srv&&DB_PASS={S} ./run.sh", "cd /srv&&DB_PASS=<redacted> ./run.sh"),
+    (f"$env:DB_PASS='{S}'; ./run.ps1", "$env:DB_PASS=<redacted> ./run.ps1"),
+    (f"docker run --env=DB_PASS={S} img", "docker run --env=DB_PASS=<redacted> img"),
+    (f"docker run -eDB_PASS={S} img", "docker run -eDB_PASS=<redacted> img"),
+    (f"set MYSQL_PWD={S}&& mysql app", "set MYSQL_PWD=<redacted> mysql app"),
+    (f"tool '{{\"DB_PASS\":\"{S}\"}}'", "tool '{\"DB_PASS\":<redacted>'"),
+])
+def test_a_random_value_under_a_name_that_ends_in_pass_or_pwd_is_hidden(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert "LEAK" not in " ".join(scrub_args(["sh", "-c", text]))
+    assert args_have_credential("sh", ["-c", text])
+
+
+def test_what_else_a_word_with_a_pass_or_pwd_value_holds_still_counts():
+    # A key later in the word still reports its credential, and still hides the word after it.
+    assert scrub_text(f"deploy TWO_PASS={S};maxTokens={S}") == "deploy TWO_PASS=<redacted>"
+    assert text_has_credential(f"deploy TWO_PASS={S};maxTokens={S}")
+    assert scrub_text(f"node x.js ORIG_PWD={S};TOKEN= {S} deploy") == "node x.js ORIG_PWD=<redacted> <redacted> deploy"
+    # Only the value up to the first space is read: here it is a word.
+    assert scrub_args(["sh", "-c", "TWO_PASS=bob ./run.sh --id 8f14e45fceea467fa9b62f3c1e1b7d11"]) == \
+        ["sh", "-c", "TWO_PASS=bob ./run.sh --id 8f14e45fceea467fa9b62f3c1e1b7d11"]
+
+
+def test_a_random_value_under_a_name_that_ends_in_pass_or_pwd_is_hidden_in_an_argument_list():
+    assert scrub_args(["env", f"DB_PASS={S}", "node", "x.js"]) == ["env", "DB_PASS=<redacted>", "node", "x.js"]
+    assert scrub_args(["docker", "run", "-e", f"MYSQL_PWD={S}", "img"]) == ["docker", "run", "-e", "MYSQL_PWD=<redacted>", "img"]
+    # As the whole string after sh -c, it is hidden to its end, as API_KEY=... is there.
+    assert scrub_args(["sh", "-c", f"DB_PASS={S} ./run.sh"]) == ["sh", "-c", "DB_PASS=<redacted>"]
+    assert scrub_args(["sh", "-c", f"API_KEY={S} ./run.sh"]) == ["sh", "-c", "API_KEY=<redacted>"]
+
+
+PASS_FOLDERS_AND_NUMBERS = [
+    # A folder under PWD, however random its parts: absolute, from home, relative, on a drive.
+    "ORIG_PWD=/app/releases/3f2a1b9 ./deploy.sh", "BUILD_PWD=/workspace/3f2a1b9/src make", "CI_PROJECT_PWD=/builds/acme/web-app/3f2a1b9c ./ci.sh",
+    "SRC_PWD=/nix/store/0c7jgw2b3yq4q3x5z6l9k8m7n6p5r4s3-hello-2.12 ./run.sh", "TMP_PWD=/private/var/folders/xz/2k3j4h5g6f7d8s9a0gn/T ./run.sh",
+    "DEPLOY_PWD=~/deploy/3f2a1b9c4d ./run.sh", "OUTPUT_PWD=C:\\build\\3f2a1b9 run.cmd", "OUTPUT_PWD=C:build3f2a1b9 run.cmd",
+    "BUILD_PWD=workspace/3f2a1b9/src make", "cd /srv&&BUILD_PWD=/workspace/3f2a1b9 make", "$env:BUILD_PWD='C:\\w\\3f2a1b9'",
+    # A number, a word with a digit or two, a version.
+    "LAST_PASS=1734789600 ./run.sh", "RENDER_PASS=GBuffer2 ./render.sh", "SHADER_PASS=pass_0x1F ./render.sh", "OCR_PASS=v2.1.0-rc3 ./ocr.sh",
+    "MIN_PASS=0.95 pytest", "HASH_PASS=sha256 ./hash.sh", "TEST_PASS=PASSED ./ci.sh",
+]
+
+
+@pytest.mark.parametrize("text", [
+    "PWD=/srv/app ./run.sh", "OLDPWD=/tmp ./run.sh", "make PASS=1", "BYPASS=true ./run.sh", "COMPASS_HOME=/x ./run.sh", "PASSENGER_ENV=prod ./run.sh",
+    "FIRST_PASS=1 ./encode.sh", "TWO_PASS=true ffmpeg -i in.mp4 out.mp4", "CI_PASS=false ./ci.sh", "NUM_PASS=3 make", "GIT_ASKPASS=/usr/bin/true git fetch",
+    "OLD_PWD=/srv/app ./run.sh", "TMP_PWD=/tmp/tmp.k8Zx9Qa2 ./run.sh", "SCRIPT_PWD=. ./run.sh", "BASE_PWD=relative/dir ./run.sh", "RENDER_PASS=depth ./render.sh",
+    "MYSQL_PWD=$MYSQL_PWD mysqldump app", "DB_PASS=${DB_PASS} ./run.sh", "DB_PASS= ./run.sh", "SAVED_PWD=$(pwd) ./run.sh", "echo $DB_PASS",
+] + PASS_FOLDERS_AND_NUMBERS)
+def test_a_name_that_ends_in_pass_or_pwd_with_a_count_a_word_a_folder_or_a_pointer_stays_as_written(text):
+    # Only a random value is taken for a password there: three letters and three digits or
+    # more, in no word or version. A readable one is left as it is, as after a name and a colon.
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+
+
+@pytest.mark.parametrize("text", PASS_FOLDERS_AND_NUMBERS)
+def test_a_folder_or_a_number_under_a_pass_or_pwd_name_stays_as_written_after_sh_c(text):
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", text]
+    assert not args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    "WORK_PWD=$HOME/builds/3f2a1b9c ./run.sh", "TMP_PWD=$TMPDIR/tmp.k8Zx9Qa2 ./run.sh", "ORIG_PWD=$PWD/sub/3f2a1b9c ./x.sh",
+    "BUILD_PWD=$(pwd)/out/3f2a1b9 make", "BUILD_PWD=`pwd`/out/3f2a1b9 make", "cd /srv && WORK_PWD=${HOME}/w/8f14e45f ./deploy.sh",
+    '$env:BUILD_PWD = "$env:TEMP\\3f2a1b9c"; ./build.ps1', "BUILD_PWD=%USERPROFILE%\\build\\3f2a1b9c run.cmd",
+    "OUT_PWD=Build/3f2a1b9c make", "OUT_PWD=out\\3f2a1b9c make",
+])
+def test_a_folder_that_starts_with_a_variable_or_is_relative_under_a_pwd_name_stays_as_written(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({text})"
+    argv = ["env", *text.split()]
+    assert scrub_args(argv) == argv
+    assert not args_have_credential(argv[0], argv[1:])
+
+
+def test_a_folder_under_a_pwd_name_stays_as_written_in_an_argument_list():
+    for args in (["env", "BUILD_PWD=/workspace/3f2a1b9/src", "make"], ["docker", "run", "-e", "ORIG_PWD=/app/releases/3f2a1b9", "img"],
+                 ["env", "LAST_PASS=1734789600", "node", "x.js"]):
+        assert scrub_args(args) == args
+        assert not args_have_credential(args[0], args[1:])
+
+
+@pytest.mark.parametrize("blob,shown", [
+    ('{"user": "bob", "password": "%s"}' % S, '{"user": "bob", "password": <redacted>'),
+    ('{"user": "bob", "password": "hunter2", "db": "app"}', '{"user": "bob", "password": <redacted> "db": "app"}'),
+    ('{"url": "https://x.example", "apiKey": "%s"}' % S, '{"url": "https://x.example", "apiKey": <redacted>'),
+    ("{'user': 'bob', 'token': '%s'}" % S, "{'user': 'bob', 'token': <redacted>"),
+    ('{"x": 1, "headers": {"Authorization": "Bearer %s"}}' % S, '{"x": 1, "headers": {"Authorization": <redacted>'),
+])
+def test_a_quoted_key_with_its_value_after_a_space_hides_the_value(blob, shown):
+    quote = '"' if "'" in blob else "'"
+    text = f"curl -d {quote}{blob}{quote} https://x.example"
+    assert scrub_text(text) == f"curl -d {quote}{shown}{quote} https://x.example"
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash(curl -d {quote}{shown}{quote} https://x.example)"
+    assert scrub_args(["node", "server.js", "--config", blob]) == ["node", "server.js", "--config", shown]
+    assert args_have_credential("node", ["server.js", "--config", blob])
+
+
+@pytest.mark.parametrize("text", [
+    "grep -r \"password\": src", "grep password: file", "echo \"token\": \"refresh\"", "jq '.a, \"token\": \"x\"' f",
+    "curl -d '{\"user\": \"bob\", \"tokens\": 5}' https://x.example", "curl -d '{\"a\": 1, \"apiKeyName\": \"primary\"}' https://x.example",
+    "curl -d '{\"user\": \"bob\", \"password\": \"\"}' https://x.example", "curl -d '{\"user\": \"bob\", \"password\": null}' https://x.example",
+    "curl -d '{\"user\": \"bob\", \"token\": \"${TOKEN}\"}' https://x.example", "curl -d '{\"user\": \"bob\", \"auth\": \"none\"}' https://x.example",
+    "curl -d '{\"user\": \"bob\", \"passwordFile\": \"/run/secrets/pw\"}' https://x.example", "curl -d '{\"x\": 1, \"credentials\": \"include\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"maxTokens\": 4096, \"model\": \"m\"}' https://x.example", "curl -d '{\"x\": 1, \"apiKey\": \"<your-api-key>\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"token_type\": \"Bearer\"}' https://x.example", "curl -d '{\"x\": 1, \"password\": \"changeme\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"primaryKey\": \"customer_account_id\"}' https://x.example", "curl -d '{\"x\": 1, \"secretName\": \"prod/db\"}' https://x.example",
+    "curl -d '{\"x\": 1, \"sessionToken\": \"abc123\"}' https://x.example", "echo 'x, \"auth\": \"oauth2-client-credentials\"'",
+])
+def test_a_quoted_key_with_a_value_that_is_no_credential_stays_as_written(text):
+    # As after a name and a colon in one word: a word, a number, a pointer, a placeholder and a
+    # path are left as they were.
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+def test_an_empty_argument_after_a_quoted_key_is_read_as_any_other():
+    args = ["node", "x.js", "a", '"password":', ""]
+    assert scrub_args(args) == args
+    assert not args_have_credential(args[0], args[1:])
+
+
+@pytest.mark.parametrize("text,shown", [
+    ('curl -d "{\\"token\\": \\"%s\\"}" https://x.example' % S, 'curl -d "{\\"token\\": <redacted>" https://x.example'),
+    ('curl -d "{\\"user\\": \\"bob\\", \\"password\\": \\"%s\\"}" https://x.example' % S,
+     'curl -d "{\\"user\\": \\"bob\\", \\"password\\": <redacted>" https://x.example'),
+    # Between escaped quotes "Bearer <token>" is split at its space too.
+    ('curl -d "{\\"headers\\":{\\"Authorization\\":\\"Bearer %s\\"}}" https://x.example' % S,
+     'curl -d "{\\"headers\\":{\\"Authorization\\":\\"Bearer <redacted>" https://x.example'),
+    ('curl -d "{\\"Authorization\\": \\"Bearer %s\\"}" https://x.example' % S, 'curl -d "{\\"Authorization\\": \\"Bearer <redacted>" https://x.example'),
+    ('tool --config "{\\"url\\":\\"https://h.example\\",\\"headers\\":{\\"Authorization\\":\\"Bearer %s\\"}}"' % S,
+     'tool --config "{\\"url\\":\\"https://h.example\\",\\"headers\\":{\\"Authorization\\":\\"Bearer <redacted>"'),
+])
+def test_a_key_between_escaped_quotes_with_its_value_after_a_space_hides_the_value(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert scrub_args(["sh", "-c", text]) == ["sh", "-c", shown]
+    assert args_have_credential("sh", ["-c", text])
+
+
+@pytest.mark.parametrize("text", [
+    'curl -d "{\\"tokens\\": 5}" https://x.example', 'curl -d "{\\"token\\": \\"${TOKEN}\\"}" https://x.example',
+    'curl -d "{\\"password\\": \\"\\"}" https://x.example', 'curl -d "{\\"apiKeyName\\": \\"primary\\"}" https://x.example',
+    'curl -d "{\\"Authorization\\":\\"Bearer ${GITHUB_TOKEN}\\"}" https://x.example', 'curl -d "{\\"auth\\": \\"Bearer\\"}" https://x.example',
+    'curl -d "{\\"Authorization\\": \\"Bearer $TOKEN\\"}" https://x.example', 'curl -d "{\\"auth\\": \\"Bearer token\\"}" https://x.example',
+])
+def test_a_key_between_escaped_quotes_with_a_value_after_a_space_that_is_no_credential_stays_as_written(text):
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+@pytest.mark.parametrize("text,shown", [
+    (f"$env:API_KEY = '{S}'; node server.js", "$env:API_KEY = <redacted> node server.js"),
+    (f'$token = "{S}"; node x.js', "$token = <redacted> node x.js"),
+    (f"irm https://x.example -Headers @{{ Authorization = 'Bearer {S}' }}", "irm https://x.example -Headers @{ Authorization = 'Bearer <redacted> }"),
+    (f"echo 'password = {S}' > app.ini", "echo 'password = <redacted>' > app.ini"),
+    (f"echo 'api_key = {S}' >> .env", "echo 'api_key = <redacted>' >> .env"),
+    # A name in quotes, as in a PowerShell table, and a name that ends in PASS or PWD.
+    (f'$h = @{{ "Authorization" = "Bearer {S}" }}; irm https://x.example -Headers $h',
+     '$h = @{ "Authorization" = "Bearer <redacted> }; irm https://x.example -Headers $h'),
+    (f"$h = @{{ 'X-Api-Key' = '{S}' }}", "$h = @{ 'X-Api-Key' = <redacted> }"),
+    (f"$env:MYSQL_PWD = '{S}'; mysqldump app", "$env:MYSQL_PWD = <redacted> mysqldump app"),
+])
+def test_a_random_value_after_a_secret_named_key_and_an_equals_sign_with_spaces_is_hidden(text, shown):
+    assert scrub_text(text) == shown
+    assert text_has_credential(text)
+    assert scrub_rule(f"Bash({text})") == f"Bash({shown})"
+    assert "LEAK" not in " ".join(scrub_args(["pwsh", "-Command", text]))
+    assert args_have_credential("pwsh", ["-Command", text])
+
+
+def test_a_command_after_a_hidden_value_with_spaces_round_the_equals_sign_is_still_followed():
+    assert scrub_text(f"$env:API_KEY = '{S}'; curl -u admin:{S} https://x.example") == "$env:API_KEY = <redacted> curl -u admin:<redacted> https://x.example"
+
+
+@pytest.mark.parametrize("text", [
+    '[ "$API_KEY" = "" ]', '[ "$1" = "--token" ]', 'test "$AUTH" = "none"', "if [ $TOKEN = x ]; then echo y; fi", "$env:API_KEY = $null",
+    "$env:API_KEY = ''", "$token = Get-Secret api", "$env:TOKEN_FILE = 'C:\\secrets\\token.txt'", "$headers = @{ Accept = 'application/json' }",
+    "@{ Authorization = $auth }", "@{ Authorization = \"Bearer $token\" }", "echo 'token = 5'", "echo 'password = required' > policy.ini",
+    "echo 'auth = none' >> app.ini", "echo 'tokens = 4096'", "git config credential.helper = store", "x = 1", "let token = await getToken()",
+    "echo 'the token = the one from the dashboard'", "echo 'api_key = ${API_KEY}'", "echo 'password = <your-password>'", "$env:PWD = 'C:\\srv\\app'",
+    "echo 'secret = changeme'", "psql -c \"select * from t where token = 'x'\"", "$env:GITHUB_TOKEN = $env:GH_TOKEN", "echo 'apiKeyName = primary'",
+    "echo 'password = hunter2' > app.ini", '[ "$DB_PASS" = "" ]', "$env:BUILD_PWD = 'C:\\w\\3f2a1b9'", "$env:LAST_PASS = 1734789600",
+    "@{ 'Accept' = 'application/json' }", '@{ "Authorization" = "Bearer $token" }', "$env:DB_PASS = 'hunter2'",
+])
+def test_a_secret_named_key_and_an_equals_sign_with_spaces_and_no_random_value_stays_as_written(text):
+    # Only a random value is taken for a credential there: a readable one, a pointer, a
+    # placeholder and a path are left as they are, so a plain-word password is printed.
+    assert scrub_text(text) == text
+    assert not text_has_credential(text)
+
+
+def test_an_empty_argument_after_a_secret_named_key_and_an_equals_sign_is_read_as_any_other():
+    args = ["pwsh", "-c", "$env:API_KEY", "=", ""]
+    assert scrub_args(args) == args
+    assert not args_have_credential(args[0], args[1:])
+
+
+def test_a_header_table_spread_over_an_argument_list_keeps_its_scheme_and_hides_the_value():
+    args = ["pwsh", "-c", "irm", "https://x.example", "-Headers", "@{", "Authorization", "=", f"Bearer {S}", "}"]
+    assert scrub_args(args) == args[:-2] + ["Bearer <redacted>", "}"]
+    assert args_have_credential(args[0], args[1:])
 
 
 def test_a_here_string_for_a_flag_that_reads_standard_input_is_hidden():
@@ -632,6 +1112,62 @@ def test_a_rule_keeps_its_closing_pattern():
     assert rule_has_credential(f"Bash(mysql -uroot -p{S}:*)")
 
 
+# ---------------------------------------------------------------- a text that is cut
+
+SHAPED = "gh" + "p_" + "Zq7xK9mP4wT2" + "vB8nR5cL1hD3" + "Jf6gY0sWe2Uk"  # made up, with the shape of a GitHub token
+
+
+@pytest.mark.parametrize("pad", range(0, 45, 4))
+def test_a_text_cut_inside_a_token_shows_none_of_it(tmp_path, pad):
+    # A finding's title holds the first 60 characters of a hook command or a rule, and a prompt
+    # hook is listed by its first 80. A token in a host name, after a URL in the same word or in
+    # front of a secret key is left to the last pass over the report, and after a cut what is
+    # left of it has no shape for that pass to find. `pad` moves the token through the cut.
+    out = "o" * pad + "ut"
+    commands = [f"notify -o {out} --cfg '{{\"u\":\"https://x.example\",\"t\":\"{SHAPED}\"}}'", f"curl -o {out} -s --retry 2 https://{SHAPED}.example/health",
+                f"notify -o {out} '{{\"id\":\"{SHAPED}\",\"token\":\"abc\"}}'", f"curl -o {out} -u {SHAPED}:x https://x.example"]
+    prompt = f"Before you stop, write {out} and check that {{\"api\":\"https://api.example\",\"key\":\"{SHAPED}\"}} still works."
+    home, proj = tmp_path / "home", tmp_path / "proj"
+    write(proj / ".claude" / "settings.json", {
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": c} for c in commands] + [{"type": "prompt", "prompt": prompt}]}]},
+        "permissions": {"allow": [f"Bash(curl -o {out} -u admin:{S} https://{SHAPED}.example)"]},
+    })
+    write(home / ".codex" / "config.toml", 'model = "x"\n')
+    write(proj / ".codex" / "hooks.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": commands[1]}]}]}})
+    write(home / ".gemini" / "settings.json", {"tools": {"allowed": [f"run_shell_command(curl -o {out} -u admin:{S} https://{SHAPED}.example)"]}})
+    report = scan(home, proj)
+    titles = [f.title for f in report.findings]
+    assert sum(t.startswith("Repository hook on Stop runs ") for t in titles) == 6
+    assert any(t.startswith("Permission rule ") for t in titles) and any(t.startswith("tools.allowed entry ") for t in titles)
+    for text in (render_text(report, top=99), render_markdown(report), json.dumps(report.to_dict())):
+        assert SHAPED[:8] not in text
+
+
+@pytest.mark.parametrize("pad", [0, 30, 59])
+def test_a_token_that_starts_before_the_cut_is_hidden_wherever_its_shape_shows(pad):
+    late = "sk-" + "a" * 200 + "7" + "b" * 20  # its digit, which makes it a token, comes 204 characters in
+    text = " " * pad + late + " and more" * 10000
+    assert cut_shown(text, 60) == (" " * pad + "<redacted>" + " and more" * 10)[:60]
+    assert cut_shown(" " * pad + SHAPED + " and more", 80) == " " * pad + "<redacted> and more"
+
+
+@pytest.mark.parametrize("filler", [0, 6, 10])
+def test_a_long_token_hidden_before_the_cut_pulls_no_part_of_another_into_the_title(tmp_path, filler):
+    # A hidden token is shorter than the token, so what follows it moves forward. Here a made-up
+    # JWT of 420 characters is hidden, and a token that started 440 characters in is then inside
+    # the first 60. It is hidden too, as the whole text is read before the cut.
+    jwt = "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "J" + ("a1B2c3D4e5F6g7H8" * 22)[:330] + "." + ("Q7rT9uV1wX3yZ5" * 6)[:65] + "x" * filler
+    command = "notify '{\"a\":\"" + jwt + "\",\"b\":\"" + SHAPED + "\",\"token\":\"abc\"}'"
+    assert SHAPED[:8] not in cut_shown(scrub_text(command), 60)
+    home, proj = tmp_path / "home", tmp_path / "proj"
+    write(proj / ".claude" / "settings.json", {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}})
+    write(home / ".claude" / "settings.json", {})
+    report = scan(home, proj)
+    assert any(f.title.startswith("Repository hook on Stop runs ") for f in report.findings)
+    for text in (render_text(report, top=99), render_markdown(report), json.dumps(report.to_dict())):
+        assert SHAPED[:8] not in text
+
+
 # ---------------------------------------------------------------- time
 
 
@@ -646,6 +1182,6 @@ def test_time_grows_in_step_with_the_input():
             best = min(best, time.perf_counter() - start)
         return best
 
-    for unit in ("--password-stdin ", "TOKEN=$(a ", "auth:a:", "mysql -pa ; ", "x <<< "):
+    for unit in ("--password-stdin ", "TOKEN=$(a ", "auth:a:", "mysql -pa ; ", "x <<< ", "x;curl -u a:b "):
         small, large = seconds(unit * 3_000), seconds(unit * 24_000)
         assert large < small * 28 + 0.05, (unit, small, large)
