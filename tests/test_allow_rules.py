@@ -139,7 +139,7 @@ def test_a_bearer_token_in_a_risky_gemini_entry_is_not_printed(tmp_path):
 
 
 @pytest.mark.parametrize("rule", [
-    "Bash(source .venv/bin/activate)", "Bash(git -C * status)", "Bash(git -C /srv/repo log *)", "Bash(java -version)",
+    "Bash(source .venv/bin/activate)", "Bash(git -C /srv/repo status)", "Bash(git -C /srv/repo log *)", "Bash(java -version)",
     "Bash(tmux ls)", "Bash(podman ps)", "Bash(awk --version)", "Bash(timeout 5 tmux ls)", "PowerShell(Import-Module posh-git)",
 ])
 def test_an_exact_rule_or_a_harmless_flag_is_not_newly_flagged(rule):
@@ -179,7 +179,7 @@ def test_exact_rules_do_not_raise_what_fail_on_high_sees(tmp_path):
     home = tmp_path / "home"
     write(home / ".aws" / "credentials", "[default]\n")
     write(home / ".claude" / "settings.json", {"permissions": {"allow": [
-        "Bash(source .venv/bin/activate)", "Bash(git -C * status)", "Bash(java -version)", "Bash(tmux ls)", "Bash(podman ps)",
+        "Bash(source .venv/bin/activate)", "Bash(git -C /srv/repo status)", "Bash(java -version)", "Bash(tmux ls)", "Bash(podman ps)",
     ]}, "sandbox": {"enabled": True}})
     report = run(ScanContext(home=home, project=None, environ={}, platform="linux"))
     assert not [f for f in report.findings if f.rule == "SH003" or f.severity.rank >= 3]
@@ -229,6 +229,16 @@ def test_no_secret_in_a_claude_allow_rule_is_printed(tmp_path):
     "Bash(git -C . -c *)", "Bash(git -C * -c *)", "Bash(git --no-pager -c core.pager=* log)",
 ])
 def test_git_options_before_the_subcommand_do_not_hide_the_wildcard(rule):
+    assert risky_allow_rule(rule)
+
+
+@pytest.mark.parametrize("rule", [
+    # https://code.claude.com/docs/en/errors names the first of these: the `*` also matches
+    # `git -C . -c core.fsmonitor=<script> status`
+    "Bash(git -C * status *)", "Bash(git -C * status)", "Bash(git -C /srv/* log)", "Bash(git -C /srv/*/repo status)",
+    "Bash(git --git-dir=* status)", "Bash(git --no-pager -C * diff)", "Bash(git -C * --no-pager log *)",
+])
+def test_a_wildcard_in_the_value_of_a_git_option_is_flagged(rule):
     assert risky_allow_rule(rule)
 
 

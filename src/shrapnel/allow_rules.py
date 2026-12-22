@@ -200,6 +200,10 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
             # `git -C <folder> *` is every git subcommand in that folder, `git -c` among them.
             option = rest[:2] if rest[0] in _GIT_OPTIONS_THEN_VALUE else rest[:1]
             rest = rest[len(option):]
+            if (rest or spec[2000:]) and any("*" in w for w in option):
+                # `git -C * status` matches `git -C . -c core.fsmonitor=<program> status`: the wildcard
+                # takes in any option before the subcommand, and Claude Code warns about such a rule.
+                return "the wildcard before the subcommand also matches 'git -c', which can name a program to run"
             if not rest and option[-1].endswith("*") and not spec[2000:]:
                 return "every 'git' subcommand"  # the rule ends in a wildcard before it names one
         if rest and rest[0].startswith("*"):
