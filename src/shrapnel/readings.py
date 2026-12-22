@@ -15,7 +15,7 @@ from collections.abc import Callable
 from itertools import combinations
 
 from .context import ScanContext
-from .model import AgentProfile, Finding, McpServer
+from .model import AgentProfile, Finding, Hook, McpServer
 
 
 # The switch that scans as if no project had been given. What a repository's own files say
@@ -63,10 +63,77 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
             worst = entry
     labels, profile, _ = worst
 
+    # What a server lets the agent do is a finding of the pass that read the server, like
+    # every other finding. Raised from the merged profile, it came from the one copy of each
+    # server kept below, and what the user's own files allow was lost when another pass read
+    # the same server with a wider approval. The pass to show is chosen above without these
+    # findings, as it was before.
+    from .scan import mcp_findings  # scan imports the readers, and the readers import this module
+
+    for _, other, findings in passes:
+        seen = len(ctx.findings)
+        for server in other.mcp_servers:
+            if server.enabled:
+                mcp_findings(ctx, other.agent, server)
+        findings += ctx.findings[seen:]
+        del ctx.findings[seen:]
+
+    for _, other, _ in passes:
+        if other is profile:
+            continue
+        # What the profile already holds is looked up in a set or a dict. Searching the list
+        # for every entry of the other pass took quadratic time: minutes for a project file
+        # with tens of thousands of rules, hooks or servers.
+        for name in ("config_files", "write_scope", "allow_rules", "deny_rules", "ask_rules", "notes"):
+            mine = getattr(profile, name)
+            held = set(mine)
+            for x in getattr(other, name):
+                if x not in held:
+                    held.add(x)
+                    mine.append(x)
+        hooks = {_hook_key(h) for h in profile.hooks}
+        for h in other.hooks:
+            if _hook_key(h) not in hooks:
+                hooks.add(_hook_key(h))
+                profile.hooks.append(h)
+        # Where the first plugin with each name and path is, and the first copy of each server.
+        plugins: dict[tuple, int] = {}
+        for i, p in enumerate(profile.plugins):
+            plugins.setdefault((p.name, p.path), i)
+        for plugin in other.plugins:
+            twin = plugins.get((plugin.name, plugin.path))
+            if twin is None:
+                plugins[plugin.name, plugin.path] = len(profile.plugins)
+                profile.plugins.append(plugin)
+            elif plugin.enabled and not profile.plugins[twin].enabled:
+                profile.plugins[twin] = plugin
+        servers: dict[tuple, int] = {}
+        for i, s in enumerate(profile.mcp_servers):
+            servers.setdefault(_server_key(s), i)
+        for server in other.mcp_servers:
+            twin = servers.get(_server_key(server))
+            if twin is None:
+                servers[_server_key(server)] = len(profile.mcp_servers)
+                profile.mcp_servers.append(server)
+            elif _reach(server) > _reach(profile.mcp_servers[twin]):
+                profile.mcp_servers[twin] = server
+    if labels:
+        profile.notes.append("approval, sandbox and network are shown " + " and ".join(labels)
+                             + ": that reading has the worse findings")
+
     # A finding that several passes raise is reported once. Two findings that one pass raises
-    # with the same key, such as two hooks on one event with a credential each, stay two.
+    # with the same key, such as two hooks on one event with a credential each, stay two. The
+    # servers of the joined profile raise theirs first: where a pass raises a finding with the
+    # same key, the copy of the server kept above, which may do the most, gives the tools and
+    # the advice, and the passes add what that copy does not raise.
+    seen = len(ctx.findings)
+    for server in profile.mcp_servers:
+        if server.enabled:
+            mcp_findings(ctx, profile.agent, server)
+    joined = ctx.findings[seen:]
+    del ctx.findings[seen:]
     merged: dict[str, list[Finding]] = {}
-    for _, _, findings in passes:
+    for findings in [joined] + [findings for _, _, findings in passes]:
         mine: dict[str, list[Finding]] = {}
         for f in findings:
             mine.setdefault(f.key, []).append(f)
@@ -78,34 +145,17 @@ def scan_all(ctx: ScanContext, switches: list[tuple[str, str]],
                 elif f.severity.rank > known[i].severity.rank:
                     known[i] = f
     ctx.findings.extend(f for group in merged.values() for f in group)
-
-    for _, other, _ in passes:
-        if other is profile:
-            continue
-        for name in ("config_files", "write_scope", "allow_rules", "deny_rules", "ask_rules", "notes"):
-            mine = getattr(profile, name)
-            mine.extend(x for x in getattr(other, name) if x not in mine)
-        profile.hooks.extend(h for h in other.hooks if h not in profile.hooks)
-        for plugin in other.plugins:
-            twin = next((p for p in profile.plugins if (p.name, p.path) == (plugin.name, plugin.path)), None)
-            if twin is None:
-                profile.plugins.append(plugin)
-            elif plugin.enabled and not twin.enabled:
-                profile.plugins[profile.plugins.index(twin)] = plugin
-        for server in other.mcp_servers:
-            twin = next((s for s in profile.mcp_servers if _same(s, server)), None)
-            if twin is None:
-                profile.mcp_servers.append(server)
-            elif _reach(server) > _reach(twin):
-                profile.mcp_servers[profile.mcp_servers.index(twin)] = server
-    if labels:
-        profile.notes.append("approval, sandbox and network are shown " + " and ".join(labels)
-                             + ": that reading has the worse findings")
     return profile
 
 
-def _same(a: McpServer, b: McpServer) -> bool:
-    return (a.name, a.scope, a.source, a.plugin, a.target) == (b.name, b.scope, b.source, b.plugin, b.target)
+def _server_key(s: McpServer) -> tuple:
+    """What two passes' copies of one server have in common."""
+    return (s.name, s.scope, s.source, s.plugin, s.target)
+
+
+def _hook_key(h: Hook) -> tuple:
+    """A hook as a value a set can hold: the four fields that two equal hooks share."""
+    return (h.agent, h.event, h.command, h.source)
 
 
 def _reach(s: McpServer) -> tuple:

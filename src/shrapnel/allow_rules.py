@@ -15,7 +15,8 @@ https://code.claude.com/docs/en/permissions as of December 2026:
 
 A rule is risky when the program it names can run other programs, evaluate code or talk to
 the network, and for a few broad tools (git, npm, make and the like) when the `*` comes
-straight after the program or after a subcommand that runs things.
+straight after the program or after a subcommand that runs things. Options that git takes
+before its subcommand, such as `-C <folder>`, are passed over first.
 
 This is a list, so it has gaps: any program can be given a way to run another. The list
 aims at the ones people write rules for. Gemini CLI's `tools.allowed` entries are read the
@@ -110,8 +111,20 @@ _BROAD: dict[str, set[str]] = {
     "brew": {"install"},
 }
 
+# Options of git that stand before the subcommand and leave it open. The second set takes its
+# value as the next word, the third in the same word: git -C <folder> --git-dir=<folder> status.
+_GIT_OPTIONS = {"-p", "--paginate", "-P", "--no-pager", "--no-replace-objects", "--no-lazy-fetch", "--no-optional-locks",
+                "--no-advice", "--bare", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
+_GIT_OPTIONS_THEN_VALUE = {"-C", "--git-dir", "--work-tree", "--namespace"}
+_GIT_OPTIONS_WITH_VALUE = ("--git-dir=", "--work-tree=", "--namespace=", "--exec-path=", "--config-env=", "--attr-source=")
+
 # What Claude Code strips from the front of a command before it matches a rule.
 _WRAPPERS = {"timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "noglob"}
+# The wrappers that run the command when -v follows them: for GNU timeout and GNU time it means
+# "say more". A bare `time` at the front of the command, or right after that `time`, is not the
+# program but the shell's own keyword, which has no -v: in bash `time -v python` runs a program
+# named -v.
+_VERBOSE_WRAPPERS = {"timeout", "time"}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _WRAPPER_ARGUMENT = re.compile(r"^(-.*|\d+(\.\d+)?[smhd]?)$")
 # Wrapper options that take their value as the next word: timeout -s KILL 30 curl ...
@@ -142,16 +155,19 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
     # The program is at the front, so the front of a very long rule is enough. A quoted
     # first word may hold spaces: "C:\Program Files\nodejs\node.exe" *
     words = _WORDS.findall(spec[:2000])
+    keyword = words[:1] == ["time"]  # the shell's own `time`; see _VERBOSE_WRAPPERS
     while words and _ASSIGNMENT.match(words[0]):
         words = words[1:]
     while words and _program(words[0]) in _WRAPPERS:
-        if words[1:2] in (["-v"], ["-V"]):
+        says_more = _program(words[0]) in _VERBOSE_WRAPPERS and not keyword
+        if words[1:2] == ["-V"] or (words[1:2] == ["-v"] and not says_more):
             return None  # `command -v name` looks a command up; it does not run one
         takes_value = _WRAPPER_VALUE_OPTIONS.get(_program(words[0]), set())
         words = words[1:]
         while words and _WRAPPER_ARGUMENT.match(words[0]):
             # An option's value is not the program: after `-s` comes the signal's name.
             words = words[2:] if words[0] in takes_value else words[1:]
+        keyword = keyword and words[:1] == ["time"]  # `time time -v`: the second is the keyword too
     if not words:
         return None
     if words[0].startswith("*"):
@@ -179,6 +195,17 @@ def _shell_rule(spec: str | None, powershell: bool) -> str | None:
         return f"'{name}' runs commands or code, or reaches the network"
     if name in _BROAD:
         rest = words[1:]
+        while name == "git" and rest and (rest[0] in _GIT_OPTIONS or rest[0] in _GIT_OPTIONS_THEN_VALUE
+                                          or rest[0].startswith(_GIT_OPTIONS_WITH_VALUE)):
+            # `git -C <folder> *` is every git subcommand in that folder, `git -c` among them.
+            option = rest[:2] if rest[0] in _GIT_OPTIONS_THEN_VALUE else rest[:1]
+            rest = rest[len(option):]
+            if (rest or spec[2000:]) and any("*" in w for w in option):
+                # `git -C * status` matches `git -C . -c core.fsmonitor=<program> status`: the wildcard
+                # takes in any option before the subcommand, and Claude Code warns about such a rule.
+                return "the wildcard before the subcommand also matches 'git -c', which can name a program to run"
+            if not rest and option[-1].endswith("*") and not spec[2000:]:
+                return "every 'git' subcommand"  # the rule ends in a wildcard before it names one
         if rest and rest[0].startswith("*"):
             return f"every '{name}' subcommand"
         after = [w for w in rest[1:] if w != "--"]

@@ -222,6 +222,20 @@ def _may_show(value: str, shell: bool) -> bool:
     return shell and bool(_SHELL_VARIABLE.match(v) or (v.rstrip(")") and set(v.rstrip(")")) <= {"*"}))
 
 
+_VARIABLE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_SHELL_VALUE = re.compile(r"\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*|env:[A-Za-z_][A-Za-z0-9_]*|\([^()]*\))|%[A-Za-z_][A-Za-z0-9_]*%|`[^`]*`")
+
+
+def _from_elsewhere(password: str, shell: bool) -> bool:
+    """mysql -p"$PW", curl -u "$NAME:$PW": the password is all of it a variable or a command's output.
+
+    It stays hidden, but no credential is written there. In single quotes a shell expands
+    nothing, and a name in mixed case may be a password that starts with a "$".
+    """
+    v = password.strip('"')
+    return bool(_VARIABLE.fullmatch(v) or (shell and _SHELL_VALUE.fullmatch(v)))
+
+
 # ---------------------------------------------------------------- question 3: is it a credential
 
 # A value that points at another variable instead of holding the secret.
@@ -337,11 +351,21 @@ _PARAM_SUFFIX = re.compile(r"(token|secret|password|passwd|auth|signature|jwt)$"
                            r"|(?:api|access|secret|private|auth|session|client|app|master|signing|license)key$")
 _OPAQUE_SEGMENT = re.compile(r"^[A-Za-z0-9_.~=:%+-]{20,}$")
 _SCHEME = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://")  # the look-behind keeps the search linear
+_LOGIN = re.compile(_SCHEME.pattern + r"([^/?#]+)@")  # a URL up to the end of its userinfo
+_SESSION_PARAMS = frozenset({"JSESSIONID", "PHPSESSID", "SESSIONID", "SESSID", "SID", "SIG", "SIGNATURE", "JWT", "PWD"})
 _LOGIN_SCHEMES = ("ssh", "git+ssh", "ssh+git", "sftp", "scp", "rsync", "git")
 
 
+@lru_cache(maxsize=4096)
 def _secret_param(name: str) -> bool:
     return bool(_SECRET_PARAMS & set(_words(name)) or _PARAM_SUFFIX.search(name.lower()))
+
+
+@lru_cache(maxsize=4096)
+def _session_param(name: str) -> bool:
+    """A parameter whose name alone says it is a session id, a signature or a password: ;sid=, ;pwd=."""
+    words = _words(name)
+    return len(words) == 1 and words[0] in _SESSION_PARAMS
 
 
 def _params_have_credential(params: str) -> bool:
@@ -414,6 +438,22 @@ def _scrub_url(url: str, text: bool) -> tuple[str, bool]:
         if ":" in authority and "@" in before_query:
             host = REDACTED + "@"
             tail = tail[tail.rindex("@", 0, len(before_query)) + 1:]
+    # jdbc:sqlserver://db:1433;user=sa;password=...: parameters after the host, where a path would
+    # start. From a secret one whose value looks like a credential on, the rest of the URL is
+    # hidden, since a password may hold ";" or "/". So is a session id or a signature that
+    # looks random (;jsessionid=, ;sid=, ;sig=), and a password named ;pwd=, unless it is a
+    # pointer or a placeholder. A readable one, such as ;SID=ORCL for a database, stays.
+    name, semi, params = host.partition(";")
+    kept = []
+    for pair in params.split(";") if semi else ():
+        key, eq, value = pair.partition("=")
+        if eq and _secret_param(key) and (_credential(key, value) or (
+                _session_param(key) and (_password_key(key) or not _readable(value)) and _params_have_credential(pair))):
+            kept.append(key + "=" + REDACTED)
+            found, tail = True, ""
+            break
+        kept.append(pair)
+    host = name + semi + ";".join(kept)
     tail, _, fragment = tail.partition("#")
     path, _, query = tail.partition("?")
     web = scheme.startswith(("http", "ws")) or not sep
@@ -451,6 +491,7 @@ def scrub_url(url: str) -> str:
 # ---------------------------------------------------------------- question 1: where a credential belongs
 
 _KEY_RUN = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+")
+_KEY_LAST = re.compile(_KEY_RUN.pattern + "$")  # the key that ends a word: $env:API_KEY, $token
 _FLAG = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SCHEMES = {"BEARER", "BASIC", "TOKEN", "DIGEST", "NEGOTIATE"}
 # The word after one of these flags is not the credential: --password-stdin reads it from
@@ -484,6 +525,11 @@ _CONTAINER_TOOLS = ("docker", "podman", "nerdctl")  # docker [compose] exec [opt
 _EXEC_VALUE_FLAGS = frozenset({"-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--detach-keys", "--index"})
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CURL_CLUSTER = re.compile(r"^-[A-Za-z#]{1,8}u$")  # -sSu name:password
+# A separator with no space after it, and the word that follows: /srv&&curl, true;mysql, x|curl.
+# The word is outside quotes, since it holds none, and the separator is not escaped. It may be
+# empty, when the separator ends its word: /srv&& curl.
+_GLUED = re.compile(r"(?<!\\)(?:&&|[;|])([^;|&\"'`]*)$")
+_FOLLOWED = frozenset({"curl", "sshpass", *_MYSQL, *_WRAPPERS, *_CONTAINER_TOOLS})
 
 
 @lru_cache(maxsize=4096)
@@ -498,6 +544,88 @@ def _password_key(key: str) -> bool:
     """A key that names a password: its value is a secret however short and readable it is."""
     words = _words(key)
     return bool(words) and (any(p in w for w in words for p in _PASSWORD_WORDS) or words[-1] in ("PWD", "PASS"))
+
+
+def _credential(key: str, value: str) -> bool:
+    """Where a key is less certain than in `KEY=value`: does its value look like a credential?
+
+    It does when it would be reported and is random, or stands under a name that says
+    password, as after a name and a colon. A word, a number, a pointer, a placeholder and a
+    path do not, so `"tokens":5` and `"apiKeyName":"primary"` stay as written there. In
+    "Bearer <token>" the token is the value.
+    """
+    scheme, space, rest = value.partition(" ")
+    if space and rest.strip() and scheme.upper() in _SCHEMES:
+        value = rest.strip()
+    if len(value) < 7 and not _password_key(key):
+        return False  # shorter than any value reported under a name that does not say password
+    return (_password_key(key) or not _readable(value)) and looks_like_inline_secret(key, value)
+
+
+@lru_cache(maxsize=4096)
+def _ends_in_pass(key: str) -> bool:
+    """MYSQL_PWD, DB_PASS, smtp.pass: PWD or PASS after another word. PWD, PASS and OLDPWD are not."""
+    words = _words(key)
+    return len(words) > 1 and words[-1] in ("PWD", "PASS")
+
+
+_VALUE_START = re.compile(r"[^\s;&|=\"'`]{0,300}")  # an unquoted value, up to where a shell or a list would end it
+_DRIVE = re.compile(r"^[A-Za-z]:")
+_FOLDER_START = re.compile(r"^([A-Za-z][A-Za-z_.-]+)[\\/]")  # out/, Build\, node_modules/
+_PASS_END = re.compile(r"(?:PASS|PWD)(?=[\"']?[=:])", re.IGNORECASE)
+_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+
+
+def _password_variable(key: str, value: str) -> bool:
+    """DB_PASS=...: a password when its value looks random.
+
+    Random here means letters and digits mixed: three or more of each, as for an opaque path
+    segment, or a run of eight or more letters and digits with two digits or more in it, in a
+    value that reads as no word, number or version. FIRST_PASS=1, LAST_PASS=1734789600,
+    RENDER_PASS=depth, RENDER_PASS=GBuffer2, SHADER_PASS=pass_0x1F and OCR_PASS=v2.1.0-rc3 are
+    left as they are, and so is a file path. Under a name that ends in PWD a value that starts
+    with /, ~, ., a variable ($, %, a backtick) or a drive, or a relative path whose first part
+    is a word, is a folder: BUILD_PWD=/workspace/3f2a1b9/src, WORK_PWD=$HOME/w/3f2a1b9c,
+    OUT_PWD=Build/3f2a1b9c. A random value that holds a slash seldom starts with a word. Only
+    the value's start is read: what stands in quotes, or else up to a space, ";", "&", "|" or "=".
+    """
+    if not _ends_in_pass(key):
+        return False
+    value = value[:301]
+    if value[:1] in ("\"", "'"):
+        close = value.find(value[0], 1)
+        v = value[1:close] if close > 0 else value[1:]
+    else:
+        v = _VALUE_START.match(value).group(0)
+    if key.upper().endswith("PWD") and (v.startswith(("/", "~", ".", "$", "%", "`")) or _DRIVE.match(v) or _FOLDER_OR_HOST.match(v)
+                                        or ((first := _FOLDER_START.match(v)) and _readable(first.group(1)))):
+        return False
+    mixed = (sum(c.isdigit() for c in v) >= 3 and sum(c.isalpha() for c in v) >= 3) or any(
+        len(p) >= 8 and sum(c.isdigit() for c in p) >= 2 and sum(c.isalpha() for c in p) >= 3 for p in _PIECE.findall(v))
+    return mixed and not _readable(v) and not _FILE_PATH.match(v)
+
+
+def _password_variable_end(word: str) -> int:
+    """Where the value starts in DB_PASS=<random>, $env:DB_PASS='<random>' or "DB_PASS":"<random>".
+
+    The name is the run of name characters that ends at the "=", wherever it stands in the
+    word, or a name in quotes before a colon, as in JSON. 0 when the word holds none.
+    """
+    for m in _PASS_END.finditer(word):
+        end = m.end()
+        quote = word[end] if word[end] in "\"'" else ""
+        sep = end + len(quote)
+        if (word[sep] == ":") != bool(quote):
+            continue  # "=" after a bare name, ":" after a quoted one
+        start = end
+        while start and word[start - 1] in _KEY_CHARS:
+            start -= 1
+        if quote and (not start or word[start - 1] != quote):
+            continue
+        key = word[start:end]
+        if not _secret_key(key) and _password_variable(key, word[sep + 1:sep + 302]):
+            return sep + 1
+    return 0
 
 
 @lru_cache(maxsize=4096)
@@ -519,8 +647,48 @@ def _flag_about_a_secret(word: str) -> bool:
     return bool(_FLAG.match(flag)) and _names_a_secret(_words(flag))
 
 
+def _spaced_key(word: str) -> str:
+    """The key in a word followed by an "=" standing alone, or nothing.
+
+    The key ends the word ($env:API_KEY, password, $env:MYSQL_PWD), or is the whole word in
+    quotes, as in a PowerShell table (@{ "Authorization" = ... }). It names a secret or ends
+    in PASS or PWD. A quoted variable, as in `[ "$API_KEY" = "" ]`, is no key.
+    """
+    if len(word) > 2 and word[0] in "\"'" and word[-1] == word[0]:
+        key = word[1:-1] if _KEY_RUN.fullmatch(word, 1, len(word) - 1) else ""
+    else:
+        named = _KEY_LAST.search(word)
+        key = named.group(0) if named else ""
+    return key if key and (_secret_key(key) or _ends_in_pass(key)) else ""
+
+
 def _program(word: str) -> str:
     return re.split(r"[\\/]", word.strip("\"'"))[-1].lower().removesuffix(".exe")
+
+
+def _followed(word: str) -> bool:
+    return _program(word.lstrip("$(`")) in _FOLLOWED
+
+
+def _glued_start(words: list[str]) -> bool:
+    """Does a command with rules here start after a separator inside a word?
+
+    It does in /srv&&curl, and in `/srv&& curl` and `/srv&&NAME=value curl`, where the program
+    is the next word that is not NAME=value.
+    """
+    after = ""  # the next word that is not NAME=value
+    for word in reversed(words):
+        # One that stands alone, and a ";" that ends a word, are read as separators already.
+        if (";" in word or "|" in word or "&&" in word) and word not in _SEPARATORS:
+            m = _GLUED.search(word)
+            part = m.group(1) if m else None
+            if part == "" and word.endswith(";"):
+                part = None
+            if part is not None and (_followed(part) if part and not _ASSIGNMENT.match(part) else _followed(after)):
+                return True
+        if not _ASSIGNMENT.match(word):
+            after = word
+    return False
 
 
 def _new_command(where: dict) -> None:
@@ -598,6 +766,15 @@ def _split(text: str) -> list[str]:
     return parts
 
 
+def _later_login(login: re.Match) -> tuple[str, str, str]:
+    """The userinfo of a URL found by _LOGIN, split at its colon. Empty for ssh://git@host, which logs in by name."""
+    userinfo = login.group(1)
+    name, colon, password = userinfo.partition(":")
+    if not colon and (name == "git" or login.group(0)[:login.start(1) - login.start() - 3].lower() in _LOGIN_SCHEMES):
+        return "", "", ""
+    return userinfo, colon, password
+
+
 def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
     """One word that is not in a credential's place by position: look inside it."""
     if len(word) < 14 and "=" not in word and ":" not in word:
@@ -610,26 +787,59 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         if len(probe) != len(word):
             probe = word
     scheme = _SCHEME.search(word) if "://" in word else None
+    # {"url":"https://h","apiKey":"..."}: a URL in quotes ends at the quote that closes it.
+    closed = min((at for at in (word.find(q, scheme.end()) for q in "\"'") if at >= 0), default=len(word)) if scheme else 0
+    after_url = None  # where the value of a key after such a URL starts
+    backslash = "\\" in word
     readable_tail = False
     for run in _KEY_RUN.finditer(probe):
         if scheme and run.start() >= scheme.start():
-            break  # inside a URL the colons belong to it: auth.example.com:8443
+            if closed == len(word):
+                break  # inside a URL the colons belong to it: auth.example.com:8443
+            if run.start() < closed:
+                continue
         end = run.end()
         quoted = end < len(word) and word[end] in "\"'"
         if quoted:
             end += 1  # "password":"..."
+        escaped = backslash and word.startswith('\\"', end)
+        if escaped:
+            end += 2  # {\"password\":\"...\"} inside double quotes
         if end >= len(word) or word[end] not in "=:" or word.startswith(("::", "://"), end):
             continue
         key = run.group(0)
         if not (_secret_key(key) or (key.startswith("-") and _secret_flag(key))):  # --key=... as --key ...
             continue
+        if escaped or (scheme and run.start() > closed):
+            # A key between escaped quotes was not read at all, and what follows a URL was read as
+            # part of it, so both are new ground. Such a key counts when its value is in quotes
+            # of the same kind and looks like a credential, and then ends the search.
+            if escaped:
+                start = end + 3
+                opened = word.startswith('\\"', end + 1)
+                close = word.find('\\"', start) if opened else -1
+                if close < 0 and (end + 1 == len(word) or (opened and word[start:].upper() in _SCHEMES)):
+                    # {\"token\": \"...\"} and \"Bearer ...\": the value is in the next word, and
+                    # is read as after a name in quotes and a colon.
+                    state["after"], state["key"] = ("quoted" if end + 1 == len(word) else "escaped-scheme"), key
+                    break
+            else:
+                start = end + 2
+                close = _closing_quote(word, end + 1) if word[end + 1:start] in ("\"", "'") else -1
+            if close < 0 or not _credential(key, word[start:close]):
+                continue
+            if scheme and run.start() > closed:
+                after_url = end + 1
+                break
+            return _redact_shapes(word[:end + 1])[0] + REDACTED, True
         if readable_tail and word[end] == ":" and not _password_key(key):
             continue  # part of a value already found readable
         value = word[end + 1:]
         if not value:
             # "Authorization:" opening a header hides the rest of it. Later in a line only a scheme
-            # word after it, such as Bearer, says a credential follows. "--token=" hides the next word.
-            state["after"] = "next" if word[end] == "=" else ("rest" if state["first"] else "scheme")
+            # word after it, such as Bearer, says a credential follows, and after a name in quotes a
+            # quoted value that looks like a credential, as in JSON. "--token=" hides the next word.
+            state["after"] = "next" if word[end] == "=" else ("rest" if state["first"] else "quoted" if quoted else "scheme")
             state["key"] = key
             return word, False
         if _may_show(value, state["shell"]) or (_words(key) == ["PWD"] and _FILE_PATH.match(_bare(value))):  # PWD=/srv/app is a folder
@@ -647,7 +857,28 @@ def _scrub_word(word: str, state: dict) -> tuple[str, bool]:
         return word[:end + 1] + REDACTED, looks_like_inline_secret(key, _bare(value))
     if scheme:
         url, found = _scrub_url(word[scheme.start():], text=True)
-        return word[:scheme.start()] + url, found
+        if after_url is not None:
+            # The value is hidden to the end of the word. What stands in front of it is shown as
+            # the reading above shows it, and where the two differ nothing after the scheme is.
+            front = _scrub_url(word[scheme.start():after_url], text=True)[0]
+            front = front if url.startswith(front) else scheme.group(0)
+            url, found = front if front.endswith(REDACTED) else front + REDACTED, True
+        # https://name:password@h1,https://name:password@h2: that was the reading of one URL. A login
+        # on a later URL in the word is hidden as the first one is, and its password is reported,
+        # also where the reading above hid it as part of the first URL. A pointer stays as written.
+        shown, last = [], 0
+        for login in _LOGIN.finditer(url, 1):
+            userinfo, colon, password = _later_login(login)
+            if userinfo and not _may_show(password if colon else userinfo, state["shell"]):
+                shown += [url[last:login.start(1)], REDACTED]
+                last = login.end(1)
+        if not found:
+            for login in _LOGIN.finditer(word, scheme.end()):
+                userinfo, colon, password = _later_login(login)
+                if (colon and password or len(userinfo) >= 16) and not is_reference(password if colon else userinfo):
+                    found = True
+                    break
+        return word[:scheme.start()] + "".join(shown) + url[last:], found
     out, hits = _redact_shapes(word)
     return out, bool(hits)
 
@@ -703,12 +934,16 @@ def _prose(key: str, rest: list[str]) -> bool:
     )
 
 
-def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] | None = None) -> tuple[list[str | None], bool]:
+def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] | None = None,
+                    first: list[str | None] | None = None) -> tuple[list[str | None], bool]:
     """Hide credentials in a run of words: arguments, or the words of one command line.
 
-    `gaps` is the white space in front of each word, when the words come from text. Returns
-    the words to print (None for one that is dropped) and whether a credential was certain.
+    `gaps` is the white space in front of each word, when the words come from text. `first` is
+    the result of the first reading, given for the second, in which a separator inside a word
+    starts a command. Returns the words to print (None for one that is dropped) and whether a
+    credential was certain.
     """
+    glued = first is not None
     out: list[str | None] = []
     found = False
     state = {"after": None, "key": "", "first": True, "shell": shell, "value_at": None, "stuck": False}
@@ -724,6 +959,39 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
             _new_command(where)  # a new line is a new command
         if after == "rest" and _prose(key, words[i:]):
             after = None
+        if after in ("quoted", "escaped-scheme"):
+            # {"user": "bob", "password": "..."}: after a name in quotes and a colon, a value in
+            # quotes that looks like a credential is one. Anything else is read as after a bare name.
+            # Between escaped quotes the value ends at \", and after \"Bearer it starts the word.
+            value = None
+            if after == "escaped-scheme":
+                close = word.find('\\"')
+                value = word[:close] if close > 0 else None
+            elif word.startswith('\\"'):
+                close = word.find('\\"', 2)
+                value = word[2:close] if close >= 2 else None
+                if close < 0 and word[2:].upper() in _SCHEMES and i + 1 < len(words):
+                    out.append(word)  # {\"Authorization\": \"Bearer ...\"}: the token is in the next word
+                    state["after"], state["key"], state["first"] = "escaped-scheme", key, False
+                    i += 1
+                    continue
+            elif word.startswith(("\"", "'")):  # an argument can be empty
+                close = _closing_quote(word, 0)
+                value = word[1:close] if close > 0 else None
+            after = "quoted-value" if value is not None and _credential(key, value) else "scheme" if after == "quoted" else None
+        if after == "spaced":
+            # $env:API_KEY = '...', @{ Authorization = 'Bearer ...' }: after a secret-named key and an
+            # "=" standing alone, the next word is its value when it looks random. A readable word,
+            # a pointer and a placeholder are left, as `[ $TOKEN = x ]` and `password = required` are.
+            close = _closing_quote(word, 0) if word.startswith(("\"", "'")) else -1
+            value = word[1:close] if close > 0 else word
+            scheme, space, rest = value.partition(" ")
+            kept = (word[:1] if close > 0 else "") + scheme + " " if space and scheme.upper() in _SCHEMES else ""
+            value = rest if kept else value
+            if _secret_key(key):
+                after = "spaced-value" if value and not _readable(value) and looks_like_inline_secret(key, value) else None
+            else:  # $env:MYSQL_PWD = '...': as for DB_PASS=...
+                after = "spaced-value" if _password_variable(key, value) else None
         if after == "scheme":
             # `--header Authorization: Bearer VALUE` as separate words, or with "Bearer VALUE" as one.
             scheme, space, value = word.partition(" ")
@@ -752,7 +1020,13 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 found = found or (not is_reference(value) and not _PLACEHOLDER.match(value) and len(value) >= 8)
             out += [None] * (len(rest) - 1)
             break
-        if after in ("next", "userpass"):
+        if after == "quoted-value":
+            out.append(REDACTED)
+            found = True
+        elif after == "spaced-value":
+            out.append(kept + REDACTED)
+            found = True
+        elif after in ("next", "userpass"):
             if _may_show(word, shell):
                 out.append(word)
             elif shell and after == "next" and word in _OPERATORS:
@@ -768,7 +1042,7 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 i = span[0]
             elif after == "userpass" and ":" in word:
                 out.append(word.split(":", 1)[0] + ":" + REDACTED)  # curl -u name:password
-                found = True
+                found = found or not _from_elsewhere(word.split(":", 1)[1], shell)
             elif _FLAG.match(_dashes(word)):
                 # A flag where the value was expected: --no-auth --token VALUE. Whichever flag
                 # the value belongs to, it must not be the one word left showing, so the flag
@@ -785,15 +1059,15 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 where["secret_flag"] = True
             if (program in _MYSQL or program == "sshpass") and word.startswith("-p") and not word.startswith("--") and len(word) > 2:
                 out.append("-p" + REDACTED)  # mysql -pPASSWORD, with no space
-                found = True
+                found = found or not _from_elsewhere(word[2:], shell)
             elif program == "curl" and len(word) > 2 and (word.startswith("--user=") or (word.startswith("-u") and not word.startswith("--"))):
                 flag = "--user=" if word.startswith("--") else "-u"  # curl -uname:password
-                name, colon, _ = word[len(flag):].partition(":")
+                name, colon, password = word[len(flag):].partition(":")
                 if _may_show(word[len(flag):], shell):
                     out.append(word)
                 else:
                     out.append(flag + (name + ":" if colon else "") + REDACTED)
-                    found = found or bool(colon)
+                    found = found or (bool(colon) and not _from_elsewhere(password, shell))
             elif program == "curl" and (word in ("-u", "--user") or _CURL_CLUSTER.match(word)):
                 out.append(word)
                 state["after"] = "userpass"
@@ -819,18 +1093,33 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                 state["after"], state["key"] = "next", "password"
             elif depth < 4 and len(word) >= 2 and word[0] in "\"'" and _closing_quote(word, 0) == len(word) - 1:
                 # A quoted stretch is one argument: a header, or a command line handed to a shell.
-                inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
-                out.append(word[0] + inner + word[0])
-                found = found or hit
+                if glued and first[i] is not None:
+                    out.append(first[i])  # it reads the same whichever program it belongs to
+                else:
+                    inner, hit = _scrub_argument(word[1:-1], depth + 1, shell)
+                    out.append(word[0] + inner + word[0])
+                    found = found or hit
             elif depth < 4 and not _SCHEME.match(word) and len(_split(word)) > 3:
                 # An argument that is itself several words: `sh -c "..."`, "Authorization: Bearer x".
-                inner, hit = _scrub_argument(word, depth + 1, shell)
-                out.append(inner)
-                found = found or hit
+                if glued and first[i] is not None:
+                    out.append(first[i])
+                else:
+                    inner, hit = _scrub_argument(word, depth + 1, shell)
+                    out.append(inner)
+                    found = found or hit
+            elif word == "=" and i and (named := _spaced_key(words[i - 1])):
+                out.append(word)  # $env:API_KEY = '...', password = ... in an ini line
+                state["after"], state["key"] = "spaced", named
             else:
                 state["value_at"] = None
                 scrubbed, hit = _scrub_word(word, state)
                 at = state["value_at"]
+                start = _password_variable_end(word) if "=" in word or ":" in word else 0
+                if start and scrubbed.startswith(word[:start]):
+                    # DB_PASS=<random>, also after a separator, $env: or a flag's "=", and
+                    # "DB_PASS":"<random>": hidden to the end of the word. What the reading above
+                    # found in the word, such as a key whose value is the next word, still counts.
+                    scrubbed, hit, at = word[:start] + REDACTED, True, None
                 span = _substitution(words, gaps, i, at, depth, state) if shell and at is not None else None
                 if span:  # TOKEN=$(cat file) ./run.sh
                     scrubbed, hit = word[:at] + span[1], span[2]
@@ -842,6 +1131,11 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
         login_seen = login_seen or word.lower() in ("login", "machine")
         if words[i].endswith(";") and not words[i].endswith("\\;"):
             _new_command(where)  # cd /srv; curl ...
+        elif (glued and ("|" in words[i] or "&&" in words[i] or ";" in words[i]) and words[i] not in _SEPARATORS
+              and (m := _GLUED.search(words[i]))):
+            _new_command(where)  # cd /srv&&curl ..., cd /srv&& curl ...
+            if m.group(1):
+                _track(where, m.group(1))
         state["first"] = False
         i += 1
 
@@ -858,19 +1152,56 @@ def _scrub_sequence(words: list[str], depth: int, shell: bool, gaps: list[str] |
                     out[k] = REDACTED
                     found = found or (not is_reference(_bare(words[k])) and len(_bare(words[k])) >= 8)
             break  # one login per command line is enough to look at
+
+    # cd /srv&&curl -u name:password, true;mysql -pPASSWORD, cd /srv&& curl ...: the walk above took
+    # `/srv&&curl` and `/srv&&` for words, so it did not see curl as a command. Text with such a word
+    # is read a second time, with a command starting after each separator inside or at the end of
+    # a word. The second reading only adds: it is used where it hides more than the first one and
+    # shows nothing that the first one hid, and nowhere else.
+    joined = "".join(words) if gaps is not None and not glued and len(words) > 1 else ""  # one word has nothing after it
+    if (";" in joined or "|" in joined or "&&" in joined) and _glued_start(words):
+        again, hit = _scrub_sequence(words, depth, shell, gaps, first=out)
+        found = found or hit
+        k = 0
+        while k < len(words):
+            end = k + 1
+            while end < len(words) and (again[end] is None or out[end] is None):
+                end += 1  # one text shown for several words, as for $(...)
+            once = out[k] + "".join(gaps[j] + out[j] for j in range(k + 1, end) if out[j] is not None)
+            twice = again[k] + "".join(gaps[j] + again[j] for j in range(k + 1, end) if again[j] is not None)
+            if twice != once and _hides_more(once, twice):
+                out[k:end] = again[k:end]
+            k = end
     return out, found
+
+
+def _hides_more(shown: str, other: str) -> bool:
+    """True when `other` is `shown` with more of it hidden: what `other` shows, `shown` shows, in order."""
+    pieces = other.split(REDACTED)
+    if len(pieces) == 1 or not shown.startswith(pieces[0]) or not shown.endswith(pieces[-1]):
+        return False
+    at, stop = len(pieces[0]), len(shown) - len(pieces[-1])
+    for piece in pieces[1:-1]:
+        at = shown.find(piece, at, stop)
+        if at < 0:
+            return False
+        at += len(piece)
+    return at <= stop
 
 
 def _scrub_argument(text: str, depth: int, shell: bool) -> tuple[str, bool]:
     """One argument made of several words. `API_KEY=value with spaces` is hidden to its end."""
     key = _KEY_RUN.match(text)
     named = bool(key) and _secret_key(key.group(0))
+    password = (not named and bool(key) and text.startswith("=", key.end())  # DB_PASS=<random> and more words
+                and _password_variable_end(text[:key.end() + 302]) == key.end() + 1)
+    named = named or password
     flag = bool(key) and not named and key.group(0).startswith("-") and _secret_flag(key.group(0))  # --key=value with spaces
     if key and text.startswith("=", key.end()) and (named or flag):
         value = text[key.end() + 1:]
         if not value or _may_show(value, shell):
             return text, False
-        found = looks_like_inline_secret(key.group(0), _bare(value))
+        found = password or looks_like_inline_secret(key.group(0), _bare(value))
         if flag and not found and depth < 4:
             found = _scrub_level(value, depth + 1, shell)[1]  # --pass="Authorization: Bearer ..."
         return text[:key.end() + 1] + REDACTED, found
@@ -1063,3 +1394,13 @@ def hide_token_shapes(node: object) -> object:
         for f in fields(node):
             setattr(node, f.name, hide_token_shapes(getattr(node, f.name)))
     return node
+
+
+def cut_shown(text: str, n: int) -> str:
+    """The first n characters of a scrubbed text, for a title, with token shapes hidden first.
+
+    Cut first, what is left of a token has no shape for the last net to find. The whole text
+    is read, once: a hidden token is shorter than the token, so what follows it moves forward,
+    and a token far from the cut can end up before it.
+    """
+    return _redact_shapes(text)[0][:n]
