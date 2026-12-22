@@ -26,6 +26,29 @@ shrapnel reads the configuration of the coding agents on your machine (Claude Co
 - **Safe to share.** Secret values never appear in a report, and your home folder is shown as `~`.
 - **Nothing to install around it.** Python 3.11 or later, standard library only.
 
+## Contributors
+
+shrapnel is built by these people.
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/christianvari"><img src="https://github.com/christianvari.png?size=160" width="80" height="80" alt=""><br><b>Christian Vari</b></a><br>
+      <a href="https://github.com/mhl42/shrapnel/commits?author=christianvari">@christianvari</a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/MarioPoneder"><img src="https://github.com/MarioPoneder.png?size=160" width="80" height="80" alt=""><br><b>Mario Poneder</b></a><br>
+      <a href="https://github.com/mhl42/shrapnel/commits?author=MarioPoneder">@MarioPoneder</a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/stbeyer"><img src="https://github.com/stbeyer.png?size=160" width="80" height="80" alt=""><br><b>Stefan Beyer</b></a><br>
+      <a href="https://github.com/mhl42/shrapnel/commits?author=stbeyer">@stbeyer</a>
+    </td>
+  </tr>
+</table>
+
+The [contributors page](https://github.com/mhl42/shrapnel/graphs/contributors) has every commit.
+
 ## Quick start
 
 ```bash
